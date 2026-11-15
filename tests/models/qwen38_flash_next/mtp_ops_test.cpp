@@ -654,9 +654,8 @@ void CheckQ4KDraftHead() {
            "single-row draft logits");
   if (std::memcmp(batched.data(), rows.data(), rows.size() * sizeof(float)))
     throw std::runtime_error("Q4_K draft logits depend on the batch width");
-  // Executor::Dense projects the draft head with the dense kernel at 1..8
-  // rows; every width must round each row like the routed single-row
-  // projection, or a seeded sampled draft depends on concurrent sessions.
+  // Every dense-kernel width must round each row like the routed single-row
+  // projection, independently of the executor's draft-head dispatch.
   const std::size_t q8_row = qfn_mmq_q8_1_bytes(kTokens, kCols) / kTokens;
   auto device_q8_1 = Allocate<std::uint8_t>(q8_row * kTokens);
   auto dense = Allocate<float>(std::size_t{kTokens} * kRows);
