@@ -104,8 +104,6 @@ bool GatedMoeType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
-/// Rows of one draft head projection: a batch drafts at most eight sessions.
-constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width. A scoped, per-thread
 // policy also lets the output head retain its existing logits-row arithmetic.
 thread_local bool prefill_phase = false;
@@ -186,7 +184,6 @@ constexpr std::uint32_t kDenseF16MaxCols = 2560;
 /// few-row, long-K shapes (measured at batch 1: [320,10240]'s five tiles at
 /// 203 us vs the row waves' 74, while [10240,320]'s 160 tiles run at 39 and
 /// keep the GEMM).
-constexpr std::uint32_t kDecodeGemvMaxRows = 2048;
 
 /// Token rows per routed F16 expert GEMM tile: the narrow tile for batches
 /// whose buckets pad to one or two 16-row tiles, the wide one when the
@@ -1348,7 +1345,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
     s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
@@ -2558,20 +2554,31 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
          w.cols <= model_->max_half_cols();
 }
 
+bool Executor::IsCopiedQ4DraftHead(const DeviceTensor& w) const {
+  return w.type == GgmlType::kQ4_K && w.data != nullptr &&
+         w.data == model_->draft_output().data &&
+         w.data != model_->draft_source().data;
+}
+
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
-                     std::uint32_t n_tokens, std::string* error_msg) const {
+                     std::uint32_t n_tokens, std::string* error_msg,
+                     bool upstream_bf16) const {
   if (w.format_state != nullptr) [[unlikely]] {
     return StageLinear(w, {x, n_tokens, 1, nullptr}, out, n_tokens, error_msg);
   }
-  if (w.type == GgmlType::kQ4_K && w.data == model_->draft_output().data &&
-      w.data != model_->output().data) {
-    // The draft head (DeviceModel::SetDraftVocab) as one routed expert:
-    // every row's logits are the same at any batch width.
-    if (n_tokens > kDraftHeadRows || s_.draft_head_ids == nullptr ||
-        qfn_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, x,
-                        s_.draft_head_ids, out, static_cast<int>(w.rows),
-                        static_cast<int>(w.cols), static_cast<int>(n_tokens), 1,
-                        1, stream_) != 0) {
+  if (IsCopiedQ4DraftHead(w)) {
+    if (n_tokens == 0 || n_tokens > kVecBatch || w.cols % 256 != 0) {
+      AssignError(error_msg, "Q4_K draft head projection failed");
+      return false;
+    }
+    PrefillPhase head_phase(false);
+    Q8Input q;
+    if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
+      return false;
+    if (qfn_mmq_q4_K_dense_vec_preq(w.data, q.data, out,
+                                    static_cast<int>(w.rows),
+                                    static_cast<int>(n_tokens),
+                                    static_cast<int>(w.cols), stream_) != 0) {
       AssignError(error_msg, "Q4_K draft head projection failed");
       return false;
     }
@@ -2671,8 +2678,8 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
-  if (!MatrixRows(n_tokens) &&
-      (w.type != GgmlType::kBF16 || w.rows < kDecodeGemvMaxRows)) {
+  if (!MatrixRows(n_tokens) && (upstream_bf16 || w.type != GgmlType::kBF16 ||
+                                w.rows < kDecodeGemvMaxRows)) {
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
     return true;
@@ -2695,7 +2702,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return true;
   }
   const bool bf16 = w.type == GgmlType::kBF16;
-  if (bf16) {
+  if (bf16 && !upstream_bf16) {
     // BF16 weight rows (GSQ-RCO mixer, indexer and gate-in projections) take
     // the one-K-reduction kernel over the same F16 activation rows as the
     // fused HC projection, with the weights staged as F16. The kernel sums
@@ -2718,15 +2725,15 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
-  const hipDataType type = HIP_R_16F;
+  const hipDataType type = bf16 ? HIP_R_16BF : HIP_R_16F;
   if (!(half_src_ == x && half_rows_ == n_tokens && half_cols_ == w.cols &&
-        !half_bf16_)) {
-    NarrowActivations(x, s_.x_half, false, static_cast<std::size_t>(n) * k,
+        half_bf16_ == bf16)) {
+    NarrowActivations(x, s_.x_half, bf16, static_cast<std::size_t>(n) * k,
                       stream_);
     half_src_ = x;
     half_rows_ = n_tokens;
     half_cols_ = w.cols;
-    half_bf16_ = false;
+    half_bf16_ = bf16;
   }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
 }
@@ -2752,8 +2759,8 @@ bool Executor::WaitCounts(std::uint32_t n_tokens,
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool low_bit) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -2814,8 +2821,10 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
     append(routed_tile_rows_);
     routed_n_tiles_ = n_tiles;
   }
-  routed_tile_cols_ = qfn_mmq_routed_tile_cols_for_counts(
-      counts_host_, static_cast<int>(c.num_experts));
+  routed_tile_cols_ =
+      low_bit
+          ? qfn_mmq_low_bit_tile_cols_for_counts(counts_host_, c.num_experts)
+          : qfn_mmq_routed_tile_cols_for_counts(counts_host_, c.num_experts);
   return n_tiles == 0 || Check(hipMemcpyAsync(s_.routed_tiles, tiles_host_,
                                               n_tiles * sizeof(std::int32_t),
                                               hipMemcpyHostToDevice, stream_),
@@ -2851,6 +2860,8 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
   } else if (silu_up != nullptr) {
     rc = qfn_mmq_moe_raw_silu(static_cast<int>(w.type), w.data, x, silu_up, ids,
                               out, M, K, T, E, U, stream_);
+  } else if (w.type == GgmlType::kQ8_0) {
+    rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
   } else {
     rc = qfn_mmq_moe_raw(static_cast<int>(w.type), w.data, x, ids, out, M, K, T,
                          E, U, stream_);
@@ -2907,7 +2918,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
       AssignError(error_msg, "expert vector pair GEMM failed");
       return false;
     }
-  } else if (same_shape) {
+  } else if (same_shape && a.type != GgmlType::kQ8_0) {
     // The wide pair shares its gather and tiled quantization as well.
     RoutedHints(a, n_tokens);
     if (qfn_mmq_moe_pair_unique(
@@ -4018,10 +4029,15 @@ bool Executor::DefaultAttention(
                          stream_);
   // Raw keys survive only until pooling. The ring holds the initial
   // pre-budget backlog and a batch, independently for trunk and predictor.
+  // Packed Q8_0 Q/K/V (including the sidecar) keeps BF16 indexer
+  // activations, separate from the producer-written F16 of mixed quant.
+  const bool upstream_indexer =
+      l.attn_qkv.type == GgmlType::kQ8_0 && !l.attn_qkv.empty();
   if (s.index_k != nullptr && !indexed) {
     if (!(projections_ready
               ? DenseBatch(l.indexer_k, x, s_.ik, n_tokens, error_msg)
-              : Dense(l.indexer_k, x, s_.ik, n_tokens, error_msg))) {
+              : Dense(l.indexer_k, x, s_.ik, n_tokens, error_msg,
+                      upstream_indexer))) {
       return false;
     }
     StoreRows(s_.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
@@ -4030,7 +4046,8 @@ bool Executor::DefaultAttention(
   const std::uint32_t* mask = nullptr;
   if (sparse) {
     if (!indexed) {
-      if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
+      if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg,
+                 upstream_indexer)) {
         return false;
       }
       RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
@@ -4390,38 +4407,8 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
     try {
       const std::size_t offset =
           static_cast<std::size_t>(n_tokens - 1) * c.hidden_size;
-      // The buckets keep the prompt batch's padded size, but only this
-      // row's slots scatter: every other assignment in them is stale from
-      // the previous compaction, and the GEMM epilogue would scatter those
-      // rows into live output slots. Clear the maps; the fresh scatter
-      // rewrites its own rows and the padding clear redoes the rest.
-      const std::size_t compact_bytes =
-          RoutedCompactRows(
-              static_cast<std::size_t>(n_tokens) * c.num_experts_used,
-              c.num_experts) *
-          sizeof(std::int32_t);
-      const bool cleared =
-          Check(hipMemsetAsync(s_.rows_token, 0xFF, compact_bytes),
-                "catch-up routed map clear", error_msg) &&
-          Check(hipMemsetAsync(s_.rows_slot, 0xFF, compact_bytes),
-                "catch-up routed map clear", error_msg);
-      // RowScratch advances down_e by whole floats, but this route packs F16
-      // down rows (half the bytes): land the one-token GEMM's output on the
-      // caller's F16-stride view so the combine reads the same rows.
-      s_.down_e =
-          reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(s_.down_e) -
-                                   static_cast<std::size_t>(n_tokens - 1) *
-                                       c.num_experts_used * c.hidden_size * 2);
-      const bool ok =
-          cleared && MoeExperts(l, x + offset, out + offset, 1, error_msg);
-      // MoeExperts deferred its epilogue to the combine over the caller's
-      // scratch view; UseScratch drops the pending flag on the restore and
-      // the catch-up row would keep its attention value instead.
-      const bool pending = moe_pending_;
-      const bool f32_rows = moe_f32_rows_;
+      const bool ok = MoeExperts(l, x + offset, out + offset, 1, error_msg);
       UseScratch(base);
-      moe_pending_ = pending;
-      moe_f32_rows_ = f32_rows;
       return ok;
     } catch (...) {
       UseScratch(base);
@@ -4498,6 +4485,7 @@ bool Executor::JoinSide(std::string* error_msg) const {
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
   return ExpertMatrixRows(n_tokens) &&
+         l.ffn_gate_exps.type != GgmlType::kQ8_0 &&
          RoutedF16Type(l.ffn_gate_exps.type, c.hidden_size) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          RoutedF16Type(l.ffn_down_exps.type, c.expert_ff);
@@ -4509,7 +4497,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  if (!RouteHints(n_tokens, error_msg)) {
+  const bool q8_experts = l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
+                          l.ffn_up_exps.type == GgmlType::kQ8_0 &&
+                          l.ffn_down_exps.type == GgmlType::kQ8_0;
+  const auto low_bit = [](GgmlType type) {
+    return type != GgmlType::kQ8_0 && type != GgmlType::kQ4_K &&
+           type != GgmlType::kQ5_K && type != GgmlType::kQ5_1;
+  };
+  if (!RouteHints(n_tokens, error_msg,
+                  low_bit(l.ffn_gate_exps.type) ||
+                      low_bit(l.ffn_up_exps.type) ||
+                      low_bit(l.ffn_down_exps.type))) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
       *error_msg += index == ext::qwen::flash_next::Layer::kMtp
@@ -4584,8 +4582,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // The wide pair leaves raw gate/up rows for the down projection's
     // quantize to activate in one pass (no SwigluKernel round trip); the
     // decode tiers fuse their own SwiGLU and keep it.
-    const bool pair_silu =
-        ExpertMatrixRows(n_tokens) && l.ffn_down_exps.format_state == nullptr;
+    const bool pair_silu = !q8_experts && ExpertMatrixRows(n_tokens) &&
+                           l.ffn_down_exps.format_state == nullptr;
     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
                       n_tokens, used, error_msg, !pair_silu)) {
       return false;
@@ -4599,7 +4597,13 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
-  MoeEpilogueRows(out, n_tokens, wmma_experts);
+  if (q8_experts && MatrixRows(n_tokens)) {
+    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
+                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
+                    used, c.hidden_size, stream_);
+  } else {
+    MoeEpilogueRows(out, n_tokens, wmma_experts);
+  }
   return true;
 }
 

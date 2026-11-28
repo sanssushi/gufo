@@ -5,6 +5,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -64,7 +65,8 @@ std::vector<float> Download(const float* device, std::size_t count) {
 std::vector<float> RunConv(const std::vector<std::uint8_t>& weights_raw,
                            q::WeightType wtype, const std::vector<float>& in,
                            const std::vector<float>& history,
-                           std::vector<float>* history_out) {
+                           std::vector<float>* history_out,
+                           void** conv_kernel) {
   const std::size_t hist_count = static_cast<std::size_t>(kHistory) * kChannels;
   const std::size_t out_count = static_cast<std::size_t>(kTokens) * kChannels;
   auto* d_w = static_cast<const std::uint8_t*>(
@@ -76,10 +78,31 @@ std::vector<float> RunConv(const std::vector<std::uint8_t>& weights_raw,
   auto* d_scratch = static_cast<float*>(Upload(zeros.data(), zeros.size() * 4));
   auto* d_out = static_cast<float*>(
       Upload(zeros.data(), (out_count + 64) * sizeof(float)));
+  hipStream_t stream = nullptr;
+  hipGraph_t graph = nullptr;
+  hipGraphExec_t exec = nullptr;
+  CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+  CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+           "capture PLE conv");
   q::PleConv(d_in, d_w, wtype, d_history, d_scratch, d_out, q::RollbackRows{},
-             kTokens, kChannels, kKernel, kDilation, nullptr);
-  CheckHip(hipGetLastError(), "PleConv launch");
-  CheckHip(hipDeviceSynchronize(), "PleConv");
+             kTokens, kChannels, kKernel, kDilation, stream);
+  CheckHip(hipStreamEndCapture(stream, &graph), "end PLE conv capture");
+  std::size_t roots = 0;
+  CheckHip(hipGraphGetRootNodes(graph, nullptr, &roots), "count PLE roots");
+  if (roots != 1)
+    throw std::runtime_error("expected one root convolution launch");
+  hipGraphNode_t root = nullptr;
+  CheckHip(hipGraphGetRootNodes(graph, &root, &roots), "PLE root");
+  hipKernelNodeParams params{};
+  CheckHip(hipGraphKernelNodeGetParams(root, &params), "PLE root kernel");
+  *conv_kernel = params.func;
+  CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+           "instantiate PLE conv");
+  CheckHip(hipGraphLaunch(exec, stream), "replay PLE conv");
+  CheckHip(hipStreamSynchronize(stream), "PLE conv");
+  CheckHip(hipGraphExecDestroy(exec), "destroy PLE executable");
+  CheckHip(hipGraphDestroy(graph), "destroy PLE graph");
+  CheckHip(hipStreamDestroy(stream), "destroy PLE stream");
   const auto all = Download(d_out, out_count + 64);
   for (std::size_t i = out_count; i < out_count + 64; ++i) {
     if (all[i] != 0.0F) {
@@ -117,11 +140,27 @@ void CheckConvFormats() {
     v = Uniform(&state, 2.0F);
   }
   std::vector<float> history32, history16;
-  const auto out32 =
-      RunConv(weights32_raw, q::WeightType::kF32, in, history, &history32);
+  void* conv32 = nullptr;
+  void* conv16 = nullptr;
+  const auto out32 = RunConv(weights32_raw, q::WeightType::kF32, in, history,
+                             &history32, &conv32);
   const auto out16 =
-      RunConv(weights16, q::WeightType::kF16, in, history, &history16);
+      RunConv(weights16, q::WeightType::kF16, in, history, &history16, &conv16);
+  std::vector<float> sequence = history;
+  sequence.insert(sequence.end(), in.begin(), in.end());
   for (std::size_t i = 0; i < out32.size(); ++i) {
+    const std::size_t token = i / kChannels;
+    const std::size_t channel = i % kChannels;
+    double acc = 0.0;
+    for (std::size_t tap = 0; tap < kKernel; ++tap) {
+      acc += static_cast<double>(weights32[channel * kKernel + tap]) *
+             sequence[(token + tap * kDilation) * kChannels + channel];
+    }
+    const double expected = acc / (1.0 + std::exp(-acc));
+    if (!(std::abs(out32[i] - expected) <= 2e-6)) {
+      throw std::runtime_error(
+          "F32 PLE convolution differs from reference at " + std::to_string(i));
+    }
     if (std::memcmp(&out32[i], &out16[i], sizeof(float)) != 0) {
       throw std::runtime_error(
           "F16 conv weights do not match the F32 encodings at element " +
@@ -130,6 +169,14 @@ void CheckConvFormats() {
   }
   if (history32 != history16) {
     throw std::runtime_error("conv history advanced differently per encoding");
+  }
+  if (history32 !=
+      std::vector<float>(sequence.begin() + in.size(), sequence.end())) {
+    throw std::runtime_error("conv did not advance the causal history");
+  }
+  if (conv32 == nullptr || conv16 == nullptr || conv32 == conv16) {
+    throw std::runtime_error(
+        "F32 PLE convolution did not use a weight-format-specific launch");
   }
   std::cout << "PLE conv F16 matches F32 over " << out32.size() << " outputs\n";
 }

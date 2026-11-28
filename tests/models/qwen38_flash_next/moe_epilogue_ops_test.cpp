@@ -31,6 +31,34 @@ void CheckHip(hipError_t error, const char* operation) {
   }
 }
 
+template<typename Launch>
+const void* ReplayCombine(Launch launch) {
+  hipStream_t stream = nullptr;
+  hipGraph_t graph = nullptr;
+  hipGraphExec_t replay = nullptr;
+  CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+  CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+           "capture combine");
+  const bool accepted = launch(stream);
+  CheckHip(hipStreamEndCapture(stream, &graph), "end combine capture");
+  std::size_t nodes = 0;
+  CheckHip(hipGraphGetNodes(graph, nullptr, &nodes), "count combine launches");
+  if (!accepted || nodes != 1)
+    throw std::runtime_error("expected one fused combine launch");
+  hipGraphNode_t root = nullptr;
+  CheckHip(hipGraphGetRootNodes(graph, &root, &nodes), "combine root");
+  hipKernelNodeParams params{};
+  CheckHip(hipGraphKernelNodeGetParams(root, &params), "combine kernel");
+  CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
+           "instantiate combine");
+  CheckHip(hipGraphLaunch(replay, stream), "replay combine");
+  CheckHip(hipStreamSynchronize(stream), "finish combine");
+  CheckHip(hipGraphExecDestroy(replay), "destroy combine executable");
+  CheckHip(hipGraphDestroy(graph), "destroy combine graph");
+  CheckHip(hipStreamDestroy(stream), "destroy combine stream");
+  return params.func;
+}
+
 template<typename T>
 class HipBuffer {
 public:
@@ -585,6 +613,34 @@ int main() {
         HipBuffer<float> d_res_padded(residual_count);
         Upload(&d_res_padded, row_residual);
         Upload(&d_norm_padded, pad_fill);
+        const auto packed_kernel = ReplayCombine([&](hipStream_t stream) {
+          return q::HcCombineMoeF16(
+              d_res_padded.get(), d_half_rows.get(), d_weights_rows.get(),
+              d_shared_rows.get(), d_gate_rows.get(), kGateStride, kSlots,
+              d_inject_rows.get(), parts, d_gamma_rows.get(), d_norm_q8.get(),
+              d_q8_rows.get(), rows, kHidden, 4, 1e-6F, stream);
+        });
+        const auto packed_q8 = Download(&d_q8_rows, d_q8_rows.bytes());
+        Upload(&d_res_padded, row_residual);
+        const auto padded_kernel = ReplayCombine([&](hipStream_t stream) {
+          return q::HcCombineMoeF16(
+              d_res_padded.get(), d_half_rows.get(), d_weights_rows.get(),
+              d_shared_rows.get(), d_gate_rows.get(), kGateStride, kSlots,
+              d_inject_rows.get(), parts, d_gamma_rows.get(),
+              d_norm_padded.get(), d_q8_rows.get(), rows, kHidden, 4, 1e-6F,
+              stream, nullptr, nullptr, nullptr, nullptr, q::WeightType::kF32,
+              pitch);
+        });
+        if (packed_kernel == padded_kernel)
+          throw std::runtime_error(
+              "packed F16/Q8 combine used the stride-aware kernel");
+        if (Download(&d_q8_rows, d_q8_rows.bytes()) != packed_q8 ||
+            Download(&d_res_padded, residual_count) !=
+                Download(&d_res_q8, residual_count))
+          throw std::runtime_error("padded F16/Q8 combine changed live bytes");
+        const auto padded_q8_norm = Download(&d_norm_padded, padded_count);
+        Upload(&d_res_padded, row_residual);
+        Upload(&d_norm_padded, pad_fill);
         if (!q::HcCombineMoeF16(d_res_padded.get(), d_half_rows.get(),
                                 d_weights_rows.get(), d_shared_rows.get(),
                                 d_gate_rows.get(), kGateStride, kSlots,
@@ -604,7 +660,11 @@ int main() {
           if (std::memcmp(
                   padded.data() + static_cast<std::size_t>(t) * pitch,
                   packed.data() + static_cast<std::size_t>(t) * 4 * kHidden,
-                  4 * kHidden * sizeof(__half)) != 0) {
+                  4 * kHidden * sizeof(__half)) != 0 ||
+              std::memcmp(
+                  padded.data() + static_cast<std::size_t>(t) * pitch,
+                  padded_q8_norm.data() + static_cast<std::size_t>(t) * pitch,
+                  pitch * sizeof(__half)) != 0) {
             throw std::runtime_error("padded F16 combine changed the norm");
           }
           for (std::uint32_t i = 0; i < kNormPad; ++i) {

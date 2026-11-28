@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -28,13 +29,14 @@
 #include <utility>
 #include <vector>
 
-#include "src/runtime/quant/ggml_gemm.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/platform/os/fs.hpp"
+#include "src/runtime/quant/ggml_gemm.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -473,6 +475,300 @@ struct ExecutorTestAccess {
     return session.graphs_.size();
   }
   static bool Capturing(const Executor& exec) { return exec.capturing_; }
+  static void CheckHip(hipError_t status, const char* operation) {
+    if (status != hipSuccess)
+      throw std::runtime_error(std::string(operation) + ": " +
+                               hipGetErrorString(status));
+  }
+  struct Launch {
+    dim3 grid;
+    const void* kernel;
+  };
+  template<typename Call>
+  static std::vector<Launch> CaptureProjection(hipStream_t stream, Call call) {
+    hipGraph_t graph = nullptr;
+    CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+             "capture projection");
+    const bool accepted = call();
+    CheckHip(hipStreamEndCapture(stream, &graph), "end projection capture");
+    if (!accepted) {
+      CheckHip(hipGraphDestroy(graph), "destroy rejected projection graph");
+      throw std::runtime_error("projection rejected");
+    }
+    std::size_t count = 0;
+    CheckHip(hipGraphGetNodes(graph, nullptr, &count),
+             "count projection nodes");
+    std::vector<hipGraphNode_t> nodes(count);
+    CheckHip(hipGraphGetNodes(graph, nodes.data(), &count), "projection nodes");
+    std::vector<Launch> launches;
+    for (auto node : nodes) {
+      hipKernelNodeParams params{};
+      CheckHip(hipGraphKernelNodeGetParams(node, &params), "projection kernel");
+      launches.push_back({params.gridDim, params.func});
+    }
+    hipGraphExec_t replay = nullptr;
+    CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),
+             "instantiate projection");
+    CheckHip(hipGraphLaunch(replay, stream), "replay projection");
+    CheckHip(hipStreamSynchronize(stream), "finish projection");
+    CheckHip(hipGraphExecDestroy(replay), "destroy projection executable");
+    CheckHip(hipGraphDestroy(graph), "destroy projection graph");
+    return launches;
+  }
+  static void CheckGroupedUnquantized(const Executor& exec,
+                                      const DeviceTensor& w, WeightType type) {
+    auto* x = exec.s_.xn;
+    auto* out = exec.s_.block_out;
+    std::vector<float> input(std::size_t{33} * w.cols);
+    for (std::size_t i = 0; i < input.size(); ++i)
+      input[i] = 0.25F * std::sin(static_cast<float>(i) * 0.03F);
+    CheckHip(hipMemcpy(x, input.data(), input.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "grouped input upload");
+    for (const auto rows : {9U, 16U, 33U}) {
+      std::vector<float> expected(std::size_t{rows} * w.rows), actual(expected);
+      for (std::uint32_t r = 0; r < rows; ++r) {
+        SmallGemm(w.data, type, x + std::size_t{r} * w.cols,
+                  out + std::size_t{r} * w.rows, 1, w.rows, w.cols,
+                  exec.stream_);
+      }
+      CheckHip(hipStreamSynchronize(exec.stream_), "finish scalar projections");
+      CheckHip(hipMemcpy(expected.data(), out, expected.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "download scalar projections");
+      std::string error;
+      const auto launches = CaptureProjection(exec.stream_, [&] {
+        return exec.DenseBatch(w, x, out, rows, &error);
+      });
+      const bool grouped =
+          std::count_if(launches.begin(), launches.end(), [&](const Launch& l) {
+            return l.grid.y == rows / 8;
+          }) == 1;
+      if ((rows > 9 && !grouped) || launches.size() != 1U + (rows % 8 != 0))
+        throw std::runtime_error(std::string(core::ToString(w.type)) +
+                                 " verification did not group " +
+                                 std::to_string(rows) + " projection rows");
+      CheckHip(hipMemcpy(actual.data(), out, actual.size() * sizeof(float),
+                         hipMemcpyDeviceToHost),
+               "download grouped projections");
+      if (std::memcmp(expected.data(), actual.data(),
+                      actual.size() * sizeof(float)) != 0)
+        throw std::runtime_error("grouped projection changed scalar results");
+    }
+  }
+  static void CheckQ8Indexer(const Executor& exec) {
+    constexpr std::uint32_t kRows = 17;
+    const auto& c = exec.config();
+    const auto pos = c.indexer_top_k;
+    const auto end = pos + kRows;
+    const auto stream = exec.stream_;
+    std::string error;
+    auto session =
+        exec.CreateSession(core::SessionMode::kSpeculative, end, &error);
+    if (!session || !exec.EnsureKv(*session, end, end, &error))
+      throw std::runtime_error("indexer session: " + error);
+
+    auto* x = exec.s_.mixed;
+    std::vector<float> input(std::size_t{kRows} * c.hidden_size);
+    std::vector<std::uint16_t> bf16(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+      // Exact BF16 bases plus an offset that survives F16 but rounds away
+      // in BF16. Vary both signs and magnitudes across K and across tokens.
+      const auto code = static_cast<std::uint16_t>((i % 3 ? 0x3e00 : 0xbe00) +
+                                                   (i * 29 + i / 113) % 256);
+      bf16[i] = code;
+      input[i] = std::bit_cast<float>((std::uint32_t{code} << 16) + 0x4000);
+    }
+    CheckHip(hipMemcpy(x, input.data(), input.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "indexer input upload");
+    const Session::Control control{.position = pos,
+                                   .blocks = 0,
+                                   .mtp_position = pos,
+                                   .hidden_row = -1,
+                                   .mtp_blocks = 0};
+    CheckHip(hipMemcpy(session->control_, &control, sizeof(control),
+                       hipMemcpyHostToDevice),
+             "indexer positions upload");
+
+    auto check = [&](const DeviceLayer& layer, Session::AttentionState attn,
+                     const std::uint32_t* position,
+                     const std::uint32_t* first_block, const char* label,
+                     bool projections_ready) {
+      CheckHip(
+          hipMemsetAsync(attn.k_cache, 0,
+                         std::size_t{pos} * c.AttentionKvDim() * sizeof(__half),
+                         stream),
+          "zero indexer fixture prefix keys");
+      CheckHip(
+          hipMemsetAsync(attn.v_cache, 0,
+                         std::size_t{pos} * c.AttentionKvDim() * sizeof(__half),
+                         stream),
+          "zero indexer fixture prefix values");
+      CheckHip(
+          hipMemsetAsync(attn.index_k, 0,
+                         std::size_t{pos} * c.indexer_head_dim * sizeof(float),
+                         stream),
+          "zero indexer fixture prefix index");
+      exec.DropReadyQ8();
+      exec.half_src_ = nullptr;
+      exec.q8t_src_ = nullptr;
+      // An F16 copy may already be resident after the Q8_0 Q/K/V projection.
+      exec.PrepareHalfInput(x, kRows, c.hidden_size);
+      if (projections_ready &&
+          !exec.DenseBatch(layer.attn_qkv, x, exec.s_.qg, kRows, &error))
+        throw std::runtime_error("sidecar Q/K/V: " + error);
+      if (!exec.Attention(layer, attn, x, exec.s_.block_out, kRows, position,
+                          first_block, pos, end / c.compress_ratio, end, true,
+                          &error, false, projections_ready, false))
+        throw std::runtime_error(std::string(label) + " attention: " + error);
+      CheckHip(hipStreamSynchronize(stream), "finish indexer attention");
+
+      // Direct upstream BLAS reference with independently supplied BF16
+      // bytes, not the projection dispatcher or its narrowing kernel.
+      CheckHip(
+          hipMemcpy(exec.s_.x_half, bf16.data(),
+                    bf16.size() * sizeof(bf16.front()), hipMemcpyHostToDevice),
+          "indexer reference activation upload");
+      bool matches = true;
+      for (const bool query : {false, true}) {
+        const auto& weight = query ? layer.indexer_q : layer.indexer_k;
+        const auto* result =
+            query ? exec.s_.iq
+                  : attn.index_k + std::size_t{pos} * c.indexer_head_dim;
+        auto* expected = exec.s_.block_out;
+        const bool batch_key = projections_ready && !query;
+        if (batch_key) {
+          SmallGemm(weight.data, WeightType::kBF16, x, expected, kRows,
+                    weight.rows, weight.cols, stream);
+        } else if (!exec.blaslt_->Gemm(weight.data, exec.s_.x_half, expected,
+                                       HIP_R_16BF, weight.rows, kRows,
+                                       weight.cols, &error)) {
+          throw std::runtime_error("BF16 indexer reference: " + error);
+        }
+        if (query) {
+          RmsNormRows(expected, layer.indexer_q_norm.f32(), expected,
+                      kRows * c.indexer_heads, c.indexer_head_dim, 1, c.rms_eps,
+                      stream);
+          Rope(expected, kRows, c.indexer_heads, c.indexer_head_dim,
+               c.rotary_dim, position, c.rope_theta, stream);
+        }
+        CheckHip(hipStreamSynchronize(stream), "finish BF16 indexer reference");
+        std::vector<float> reference(std::size_t{kRows} * weight.rows);
+        std::vector<float> actual(reference.size());
+        const auto bytes = reference.size() * sizeof(float);
+        CheckHip(
+            hipMemcpy(reference.data(), expected, bytes, hipMemcpyDeviceToHost),
+            "download BF16 indexer reference");
+        CheckHip(hipMemcpy(actual.data(), result, bytes, hipMemcpyDeviceToHost),
+                 "download indexer result");
+        if (!std::all_of(actual.begin(), actual.end(),
+                         [](float v) { return std::isfinite(v); }) ||
+            std::memcmp(reference.data(), actual.data(), bytes) != 0) {
+          std::cerr << label << " indexer " << (query ? "Q" : "K")
+                    << " differs from "
+                    << (batch_key ? "BF16-weight SmallGemm\n"
+                                  : "BF16 activation BLAS\n");
+          matches = false;
+        }
+      }
+      exec.half_src_ = nullptr;
+      return matches;
+    };
+    const bool trunk =
+        check(exec.model_->layers().back(), session->attention_.back(),
+              &session->control_->position, &session->control_->blocks,
+              "Q8_0 trunk", false);
+    const auto& mtp = session->mtp_;
+    const bool draft =
+        check(exec.model_->mtp(),
+              {.k_cache = mtp.k_cache,
+               .v_cache = mtp.v_cache,
+               .index_k = mtp.index_k,
+               .block_k = mtp.block_k},
+              &session->control_->mtp_position, &session->control_->mtp_blocks,
+              "Q8_0 sidecar", true);
+    if (!trunk || !draft)
+      throw std::runtime_error("Q8_0 attention lost its BF16 indexer route");
+  }
+  static void CheckQ8SidecarMoe(const Executor& exec) {
+    // Tie at 128 cost units for widths 16 and 48 in the upstream planner.
+    // The GSQ cost model instead chooses width 48.
+    const unsigned int counts[] = {16, 33};
+    if (qfn_mmq_routed_tile_cols_for_counts(counts, 2) != 16)
+      throw std::runtime_error("legacy routed MMQ changed its column tile");
+    if (qfn_mmq_low_bit_tile_cols_for_counts(counts, 2) != 48)
+      throw std::runtime_error("low-bit routed MMQ changed its column tile");
+    constexpr std::uint32_t kRows = 33;
+    const auto& c = exec.config();
+    const auto& layer = exec.model_->mtp();
+    const auto s = exec.s_;
+    const auto stream = exec.stream_;
+    const auto used = c.num_experts_used;
+    const auto last = kRows - 1;
+    std::vector<float> input(std::size_t{kRows} * c.hidden_size);
+    for (std::size_t i = 0; i < input.size(); ++i)
+      input[i] = 0.65F * std::sin(static_cast<float>(i) * 0.013F);
+    CheckHip(hipMemcpy(s.mixed, input.data(), input.size() * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "sidecar FFN input upload");
+    bool matches = true;
+    for (const bool last_only : {false, true}) {
+      exec.UseScratch(s);
+      CheckHip(hipMemsetAsync(s.block_out, 0xff, input.size() * sizeof(float),
+                              stream),
+               "poison sidecar FFN output");
+      std::string error;
+      if (!exec.Moe(layer, s.mixed, s.block_out, kRows, &error, last_only))
+        throw std::runtime_error("sidecar FFN: " + error);
+      CheckHip(hipStreamSynchronize(stream), "finish sidecar FFN");
+      const auto row = last_only ? last : 0;
+      const auto rows = kRows - row;
+      float* out = s.block_out + std::size_t{row} * c.hidden_size;
+      std::vector<float> actual(std::size_t{rows} * c.hidden_size);
+      const auto bytes = actual.size() * sizeof(float);
+      CheckHip(hipMemcpy(actual.data(), out, bytes, hipMemcpyDeviceToHost),
+               "download sidecar FFN");
+
+      // Reuse the router and shared expert, but not the routed projections.
+      // Upstream's all-Q8_0 sidecar runs separate MMQs, F32 SwiGLU and the
+      // F32 epilogue, even when only the last scratch row survives.
+      const auto* ids = s.ids + std::size_t{row} * used;
+      const auto* x = s.mixed + std::size_t{row} * c.hidden_size;
+      exec.RoutedHints(layer.ffn_gate_exps, rows);
+      const auto project = [&](const DeviceTensor& w, const float* in,
+                               float* dst, int tokens, int experts_used) {
+        return qfn_mmq_moe_raw(static_cast<int>(GgmlType::kQ8_0), w.data, in,
+                               ids, dst, w.rows, w.cols, tokens, w.experts,
+                               experts_used, stream) == 0;
+      };
+      if (!project(layer.ffn_gate_exps, x, s.gate_e, rows, used) ||
+          !project(layer.ffn_up_exps, x, s.up_e, rows, used))
+        throw std::runtime_error("sidecar reference gate/up MMQ failed");
+      Swiglu(s.gate_e, s.up_e, std::size_t{rows} * used * c.expert_ff, stream);
+      if (!project(layer.ffn_down_exps, s.gate_e, s.down_e, rows * used, 1))
+        throw std::runtime_error("sidecar reference down MMQ failed");
+      MoeEpilogueVec4(
+          s.down_e, s.weights + std::size_t{row} * used,
+          s.shexp_out + std::size_t{row} * c.hidden_size,
+          s.router + std::size_t{row} * (c.num_experts + 1) + c.num_experts,
+          c.num_experts + 1, out, rows, used, c.hidden_size, stream);
+      CheckHip(hipStreamSynchronize(stream), "finish sidecar reference");
+      std::vector<float> expected(actual.size());
+      CheckHip(hipMemcpy(expected.data(), out, bytes, hipMemcpyDeviceToHost),
+               "download sidecar FFN reference");
+      if (!std::all_of(actual.begin(), actual.end(),
+                       [](float v) { return std::isfinite(v); }) ||
+          std::memcmp(expected.data(), actual.data(), bytes) != 0) {
+        std::cerr << "sidecar " << (last_only ? "last-row" : "full")
+                  << " FFN differs from separate Q8_0 MMQs and F32 epilogue\n";
+        matches = false;
+      }
+    }
+    exec.UseScratch(s);
+    if (!matches)
+      throw std::runtime_error("Q8_0 sidecar lost its routed MMQ path");
+  }
   static void CheckQ4Dense(const Executor& exec, const DeviceTensor& w,
                            bool draft) {
     if (w.type != GgmlType::kQ4_K)
@@ -489,15 +785,24 @@ struct ExecutorTestAccess {
       std::string error;
       if (draft && rows > 8) {
         if (exec.Dense(w, exec.s_.mixed, exec.s_.block_out, rows, &error) ||
-            error != "Q4_K draft head projection failed")
+            exec.DenseBatch(w, exec.s_.mixed, exec.s_.block_out, rows, &error))
           throw std::runtime_error("copied Q4 draft head accepted wide batch");
         continue;
       }
+      const void* reference_kernel = nullptr;
       if (draft) {
-        if (qfn_mmq_moe_vec(static_cast<int>(w.type), w.data, exec.s_.mixed,
-                            exec.s_.draft_head_ids, exec.s_.block_out, w.rows,
-                            w.cols, rows, 1, 1, exec.stream_) != 0)
-          throw std::runtime_error("Q4 draft reference failed");
+        auto* q8 = exec.s_.mixed_q8_1;
+        if (qfn_mmq_quantize_q8_1(exec.s_.mixed, q8, rows, w.cols,
+                                  exec.stream_) != 0)
+          throw std::runtime_error("Q4 draft reference quantization failed");
+        const auto reference = CaptureProjection(exec.stream_, [&] {
+          return qfn_mmq_q4_K_dense_vec_preq(w.data, q8, exec.s_.block_out,
+                                             w.rows, rows, w.cols,
+                                             exec.stream_) == 0;
+        });
+        if (reference.size() != 1)
+          throw std::runtime_error("Q4 draft reference needs one projection");
+        reference_kernel = reference.front().kernel;
       } else if (rows <= 8) {
         if (qfn_mmq_dense_vec(static_cast<int>(w.type), w.data, exec.s_.mixed,
                               exec.s_.block_out, w.rows, rows, w.cols,
@@ -518,8 +823,20 @@ struct ExecutorTestAccess {
         throw std::runtime_error("Q4 dense reference download failed");
       exec.DropReadyQ8();
       exec.half_src_ = nullptr;
-      if (!exec.Dense(w, exec.s_.mixed, exec.s_.block_out, rows, &error))
+      if (draft) {
+        exec.mixed_q8_ready_ = {exec.s_.mixed, exec.s_.mixed_q8_1, rows,
+                                w.cols};
+        const auto launches = CaptureProjection(exec.stream_, [&] {
+          return exec.DenseBatch(w, exec.s_.mixed, exec.s_.block_out, rows,
+                                 &error);
+        });
+        if (launches.size() != 1 || launches.front().kernel != reference_kernel)
+          throw std::runtime_error(
+              "copied Q4 draft head did not reuse Q8_1 in its dense kernel");
+      } else if (!exec.Dense(w, exec.s_.mixed, exec.s_.block_out, rows,
+                             &error)) {
         throw std::runtime_error("Q4 dense executor: " + error);
+      }
       if (hipStreamSynchronize(exec.stream_) != hipSuccess ||
           hipMemcpy(actual.data(), exec.s_.block_out, count * sizeof(float),
                     hipMemcpyDeviceToHost) != hipSuccess)
@@ -1338,8 +1655,14 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
   const bool q4_dense_only =
       argc == 2 && std::string_view(argv[1]) == "--q4-dense-only";
-  const bool focused = graph_only || router_only;
-  if (argc != 1 && !focused && !q4_dense_only)    return 2;
+  const bool q8_indexer_only =
+      argc == 2 && std::string_view(argv[1]) == "--q8-indexer-only";
+  const bool q8_moe_only =
+      argc == 2 && std::string_view(argv[1]) == "--q8-moe-only";
+  const bool focused =
+      graph_only || router_only || q8_indexer_only || q8_moe_only;
+  if (argc != 1 && !focused && !q4_dense_only)
+    return 2;
   try {
     auto config = SyntheticConfig();
     if (focused) {
@@ -1382,7 +1705,38 @@ int main(int argc, char** argv) {
       }
       rocm::ExecutorTestAccess::CheckNormAllocation(
           *exec, style == rocm::TrunkStyle::kGsqRco ? 32 : 0);
+      if (!graph_only && !q4_dense_only &&
+          style == rocm::TrunkStyle::kQ8Control) {
+        if (!q8_moe_only)
+          rocm::ExecutorTestAccess::CheckQ8Indexer(*exec);
+        if (q8_indexer_only) {
+          std::cout
+              << "Q8_0 trunk and sidecar match the BF16 indexer reference\n";
+          return 0;
+        }
+        rocm::ExecutorTestAccess::CheckQ8SidecarMoe(*exec);
+        if (q8_moe_only) {
+          std::cout << "Q8_0 sidecar FFN matches separate routed MMQs\n";
+          return 0;
+        }
+      }
       if (!graph_only) {
+        if (!q4_dense_only && style == rocm::TrunkStyle::kQ8Control) {
+          const auto& layer = model->layers()[0];
+          bool passed = true;
+          for (const auto* w : {&layer.hc_ffn.inject, &layer.router,
+                                &model->layers().back().indexer_k}) {
+            try {
+              rocm::ExecutorTestAccess::CheckGroupedUnquantized(
+                  *exec, *w, static_cast<rocm::WeightType>(w->type));
+            } catch (const std::exception& error) {
+              std::cerr << error.what() << '\n';
+              passed = false;
+            }
+          }
+          if (!passed)
+            return 1;
+        }
         if (style == rocm::TrunkStyle::kQ8Control)
           rocm::ExecutorTestAccess::CheckQ4Dense(*exec, model->draft_output(),
                                                  true);

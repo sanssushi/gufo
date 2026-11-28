@@ -15,6 +15,8 @@ void qfn_mmq_set_routed_tile_cols(int cols);
 
 int qfn_mmq_routed_tile_cols_for_counts(const unsigned int *counts,
                                         int n_experts);
+int qfn_mmq_low_bit_tile_cols_for_counts(const unsigned int *counts,
+                                         int n_experts);
 
 // Dense quantized projection out[N][M] = W[M][K] x[N][K] for the loader's
 // dense and shexpert formats.
@@ -103,6 +105,11 @@ int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
 int qfn_mmq_build_ids_maps(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, hipStream_t stream);
+
+int qfn_mmq_q8_0_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
 
 int qfn_mmq_moe_raw(
     int weight_type, const void * W, const float * X_f32, const int32_t * ids,

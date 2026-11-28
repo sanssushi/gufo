@@ -161,6 +161,80 @@ void SpotOracle(const std::vector<__half>& w, const std::vector<__half>& x,
   }
 }
 
+struct ProjectionLaunch {
+  dim3 grid;
+  const void* kernel;
+};
+
+template<typename Launch>
+ProjectionLaunch CaptureProjection(Launch launch) {
+  hipStream_t stream = nullptr;
+  hipGraph_t graph = nullptr;
+  hipGraphExec_t exec = nullptr;
+  CheckHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+  CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+           "capture projection");
+  const bool accepted = launch(stream);
+  CheckHip(hipStreamEndCapture(stream, &graph), "end projection capture");
+  if (!accepted)
+    throw std::runtime_error("projection rejected");
+  hipGraphNode_t root = nullptr;
+  std::size_t roots = 1;
+  CheckHip(hipGraphGetRootNodes(graph, &root, &roots), "projection root");
+  hipKernelNodeParams params{};
+  CheckHip(hipGraphKernelNodeGetParams(root, &params), "projection parameters");
+  CheckHip(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
+           "instantiate projection");
+  CheckHip(hipGraphLaunch(exec, stream), "replay projection");
+  CheckHip(hipStreamSynchronize(stream), "projection completion");
+  CheckHip(hipGraphExecDestroy(exec), "destroy projection executable");
+  CheckHip(hipGraphDestroy(graph), "destroy projection graph");
+  CheckHip(hipStreamDestroy(stream), "destroy projection stream");
+  return {params.gridDim, params.func};
+}
+
+bool CheckF16ProjectionTiles() {
+  constexpr std::size_t rows = 129;
+  constexpr std::size_t cols = 32;
+  constexpr std::size_t max_tokens = 1024;
+  std::vector<__half> weights(rows * cols), input(max_tokens * cols);
+  for (std::size_t r = 0; r < rows; ++r) {
+    std::fill_n(weights.data() + r * cols, cols,
+                __float2half_rn(static_cast<float>(r + 1) / 128.0F));
+  }
+  for (std::size_t t = 0; t < max_tokens; ++t) {
+    std::fill_n(input.data() + t * cols, cols,
+                __float2half_rn(static_cast<float>(t + 1) / 1024.0F));
+  }
+  HipBuffer<__half> w(weights.size()), x(input.size());
+  HipBuffer<float> out(max_tokens * rows);
+  Upload(&w, weights);
+  Upload(&x, input);
+  bool ok = true;
+  for (std::size_t tokens : {max_tokens - 1, max_tokens}) {
+    const auto launch = CaptureProjection([&](hipStream_t stream) {
+      return q::UnquantizedF16Gemm(w.get(), x.get(), out.get(), tokens, rows,
+                                   cols, stream);
+    });
+    const auto actual = Download(&out, max_tokens * rows);
+    for (std::size_t t = 0; t < tokens; ++t) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        const float expected = static_cast<float>((t + 1) * (r + 1)) / 4096.0F;
+        if (actual[t * rows + r] != expected)
+          throw std::runtime_error("F16 projection differs from exact dot");
+      }
+    }
+    const dim3 grid = tokens < max_tokens ? dim3(16, 3) : dim3(8, 2);
+    if (launch.grid.x != grid.x || launch.grid.y != grid.y) {
+      std::cerr << "F16 projection at " << tokens << " tokens launched "
+                << launch.grid.x << 'x' << launch.grid.y << " instead of "
+                << grid.x << 'x' << grid.y << '\n';
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 // Fusing the projection must preserve every downstream representation,
 // including the inject partials' reduction order and quantization ties.
 void CheckFusedProjection(std::uint32_t tokens) {
@@ -244,6 +318,32 @@ void CheckFusedProjection(std::uint32_t tokens) {
     throw std::runtime_error("HC F16-only projection rejected");
   Exact(d_ref_half, d_out_half, "F16-only mixed row");
   Exact(d_ref_inject, d_out_inject, "F16-only inject partials");
+  if (tokens == 96) {
+    constexpr std::size_t pitch = kDim + kNormPad;
+    const auto count = (tokens - 1) * pitch + kDim;
+    std::vector<__half> padded(count, __float2half_rn(123.0F));
+    for (std::size_t t = 0; t < tokens; ++t)
+      std::copy_n(norm_half.data() + t * kDim, kDim, padded.data() + t * pitch);
+    HipBuffer<__half> d_padded(count);
+    Upload(&d_padded, padded);
+    const auto run = [&](const __half* xn, std::uint32_t stride) {
+      const auto launch = CaptureProjection([&](hipStream_t stream) {
+        return q::HcMixF16Gemm(
+            d_up.get(), d_low.get(), xn, nullptr, d_out.get(), d_out_half.get(),
+            d_out_q8.get(), nullptr, tokens, kHidden, kRank, stream,
+            q::WeightType::kQ8_0, q::WeightType::kF32, stride);
+      });
+      return launch.kernel;
+    };
+    const auto packed_kernel = run(d_norm.get(), 0);
+    const auto padded_kernel = run(d_padded.get(), pitch);
+    Exact(d_ref, d_out, "padded Q8 mixer F32 row");
+    Exact(d_ref_half, d_out_half, "padded Q8 mixer F16 row");
+    Exact(d_ref_q8, d_out_q8, "padded Q8 mixer tiled Q8 row");
+    if (packed_kernel == nullptr || padded_kernel == nullptr ||
+        packed_kernel == padded_kernel)
+      throw std::runtime_error("packed Q8 mixer did not use its own launch");
+  }
   std::cerr << "HC projection fusion exact at " << tokens << " tokens\n";
 }
 
@@ -2148,7 +2248,10 @@ int main() {
       for (bool with_inject : {false, true})
         for (float scale : {0.0001F, 1.0F, 10000.0F})
           CheckFusedDecodeMixer(n, with_inject, scale, MixerReference::Batch);
+    const bool f16_tiles = CheckF16ProjectionTiles();
     CheckFusedProjection(96);
+    if (!f16_tiles)
+      return 1;
     CheckFusedProjection(2049);
     for (std::uint32_t n : {7U, 96U, 1619U})
       CheckFusedInjectPartials(n);

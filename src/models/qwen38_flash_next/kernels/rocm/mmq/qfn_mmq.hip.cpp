@@ -40,18 +40,10 @@ extern "C" void qfn_mmq_set_routed_tile_cols(int cols) {
     g_routed_tile_cols = cols > 0 ? cols : 0;
 }
 
-extern "C" int qfn_mmq_routed_tile_cols_for_counts(
-        const unsigned int *counts, int n_experts) {
+template <int kPanel>
+static int routed_tile_cols_for_counts(const unsigned int *counts, int n_experts) {
 
     if (!counts || n_experts <= 0) return 0;
-    /* Per tile the kernel re-streams and re-decodes one weight row slice for
-     * every column tile, while the pad columns a wider tile leaves are cheap
-     * fragment work over data already in flight. kPanel is that fixed tile
-     * cost in units of one pad column: forced-width sweeps of the routed
-     * prefill GEMMs put the per-launch optimum at 48 columns at 2048-4096
-     * token chunks, and under-shooting the width costs more than over-shooting
-     * (0.9 vs 0.25 ms per launch), so 32 reproduces the measured optima. */
-    constexpr int kPanel = 32;
     int best_cols = 0;
     long long best_cost = 0;
     for (int w = 16; w <= 80; w += 16) {
@@ -68,6 +60,17 @@ extern "C" int qfn_mmq_routed_tile_cols_for_counts(
         }
     }
     return best_cols;
+}
+
+extern "C" int qfn_mmq_routed_tile_cols_for_counts(
+        const unsigned int *counts, int n_experts) {
+    return routed_tile_cols_for_counts<16>(counts, n_experts);
+}
+
+extern "C" int qfn_mmq_low_bit_tile_cols_for_counts(
+        const unsigned int *counts, int n_experts) {
+    // Low-bit MMQ pays more to re-stream and re-decode the weights.
+    return routed_tile_cols_for_counts<32>(counts, n_experts);
 }
 
 __global__ static void qfn_mmq_sanitize_f32_kernel(float *p, uint64_t n) {
@@ -166,7 +169,7 @@ int qfn_mmq_dense_impl(
     char *src1_q8_1 = src1_q8_1_pool.get();
 
         quantize_mmq_q8_1_hip(
-            X_f32, nullptr, nullptr, (void *)src1_q8_1,
+            X_f32, nullptr, (void *)src1_q8_1,
             type, K, (int64_t)K, 0, 0,
             ne10_padded, ne11, ne12, ne13,
             stream);
@@ -275,7 +278,7 @@ extern "C" int qfn_mmq_dense(
     }
 }
 
-template <ggml_type type>
+template <ggml_type type, bool plain = false>
 int qfn_mmq_moe_impl(
         const char    * tag,
         const void    * W,
@@ -337,9 +340,16 @@ int qfn_mmq_moe_impl(
     const int si1  = n_expert_used;
     const int sis1 = 1;
 
-    ggml_hip_launch_mm_ids_helper(
-        ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-        n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K ||
+        type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1) {
+        ggml_hip_launch_mm_ids_helper(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    } else {
+        ggml_hip_launch_mm_ids_helper_split(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    }
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -358,11 +368,19 @@ int qfn_mmq_moe_impl(
     const int64_t s12_src = (int64_t)K * ne11;
     const int64_t s13_src = (int64_t)K * ne11 * ne12;
 
-        quantize_mmq_q8_1_hip(
+    if (!plain && X_up != nullptr) {
+        quantize_mmq_q8_1_silu_hip(
             X_f32, X_up, ids_src1.get(), (void *)src1_q8_1.get(),
             type, K, s11_src, s12_src, s13_src,
             ne10_padded, ne_get_rows, 1, 1,
             stream);
+    } else {
+        quantize_mmq_q8_1_hip(
+            X_f32, ids_src1.get(), (void *)src1_q8_1.get(),
+            type, K, s11_src, s12_src, s13_src,
+            ne10_padded, ne_get_rows, 1, 1,
+            stream);
+    }
 
     err = hipGetLastError();
     if (err != hipSuccess) {
@@ -687,7 +705,7 @@ extern "C" int qfn_mmq_q8_0_moe_raw(const void* W, const float* X,
                                     const int32_t* ids, float* out, int M,
                                     int K, int n_tokens, int n_experts,
                                     int n_expert_used, hipStream_t stream) {
-  return qfn_mmq_moe_impl<GGML_TYPE_Q8_0>(
+  return qfn_mmq_moe_impl<GGML_TYPE_Q8_0, true>(
       "qfn_mmq_q8_0_moe_raw", W, X, ids, out, M, K, n_tokens, n_experts,
       n_expert_used, stream, nullptr, nullptr);
 }
@@ -812,6 +830,9 @@ extern "C" int qfn_mmq_moe_raw(
         int weight_type, const void * W, const float * X, const int32_t * ids,
         float * out, int M, int K, int n_tokens, int n_experts, int n_expert_used,
         hipStream_t stream) {
+    if (weight_type == GGML_TYPE_Q8_0)
+        return qfn_mmq_q8_0_moe_raw(W, X, ids, out, M, K, n_tokens, n_experts,
+                                    n_expert_used, stream);
     return moe_mmq_projection(weight_type, "qfn_mmq_moe_raw", W, X, ids, out, M,
                               K, n_tokens, n_experts, n_expert_used, stream,
                               nullptr, nullptr);
