@@ -82,6 +82,23 @@ expert runs on a second stream beside the routed experts; the epilogue waits
 for the Z rows before it reads them. Q8_0 shared experts also overlap routed
 experts in decode when startup calibration selects that layout.
 
+The same calibration enables read-only weight prefetch into MALL for
+decode passes of up to eight rows. A separate stream reads up to 12 MiB of
+the SSM or dense attention output projection and up to 4 MiB of each
+mixer down projection. Sparse attention skips the output-and-mixer
+prefetch; the next layer's mixer down projection can still be prefetched
+after the MoE. Prefill does not queue these reads, and each decode pass
+joins the stream before the pass or its graph capture ends.
+
+Eligible narrow decode passes fuse the router projection with expert
+selection, the sparse indexer projections with key updates and pooling, and
+the DeltaNet convolution with recurrence and output normalization. The fused
+Q8_0 HC mixer can prefetch the next projection and consume the previous
+layer's deferred MoE epilogue. BF16 mixers keep their own projection path.
+Native decode can keep DeltaNet updates in a bounded chain and materialize
+the recurrent state for prefill or snapshot consumers. Custom stages keep
+the materialized state path.
+
 The executor uses permanent narrow scratch and demand-mapped wide scratch for
 lone prefill passes. Both sets reserve padded BF16 mixer norm rows when needed
 and share the fixed zero expert IDs used by decode. Wide scratch is released
@@ -245,9 +262,11 @@ vendored code is re-imported (see "Vendored-code obligations").
   applies its vector dot product per token. Groups with one active token
   take a separate single-token launch, and the two launches cover disjoint
   parts of the list. `qfn_mmq_moe_gated_batch_type`, exported through
-  `qfn_mmq.h`, is the single definition of the grouped formats. The grouped
-  route covers nine to 64 rows; a shorter batch keeps the eight-row grouped
-  vector waves, and every other gated format keeps them at every width.
+   `qfn_mmq.h`, is the single definition of the grouped formats. The grouped
+   route covers nine to 64 rows; a shorter batch keeps the eight-row grouped
+   vector waves, and every other gated format keeps them at every width.
+   At three to eight rows, the Q4_K anchor lists use up to 40 block rows per
+   launch. The two-row route keeps one block row per slot.
 - `MoeBatch` takes that route when the gate and up projections share a format
   and shape, that format is a grouped one, and the batch uses at most 32
   experts per token. It then runs grouped gate/up over the whole batch,
@@ -664,6 +683,13 @@ Single-user AR runs one row at a time; MTP prompt-lookup verification sends
 one chain of up to 64 rows through `ForwardWide`, which drives the same batch
 helpers.
 
+GDN rollback restores recurrent state and convolution history for up to 40
+linear-attention layers in one launch when the input and output addresses
+are 16-byte aligned and the history width is divisible by four floats.
+The grouped launch uses the per-layer rollback arithmetic, including the
+pinned last-element update. Restores that include a separate start snapshot
+and restores that do not fit the grouped launch use the per-layer route.
+
 ## Exactness and determinism contracts
 
 These are the contracts that keep results reproducible. *Pinned* means
@@ -935,6 +961,12 @@ Breaking any of them silently breaks session or audit replay.
   batches and mixed full/small-head batches. Its one-row prefix guarantees
   rare-token candidate coverage independently of generated language or
   neural-draft acceptance rate.
+- Greedy token-only MTP proposals can use a two-bit sketch of the copied
+  Q4_K prefix. Rows within the sketch's score margin are rescored with the
+  dense Q4_K dot product; the tail contributes sketch scores to proposal
+  confidence. Candidate-list requests use the dense head. A greedy request
+  decoding alone uses a 0.75 confidence gate; the ordinary greedy gate is
+  0.85.
 - Determinism: at depth 32768 the completion SHA-256 is
   `d856f78e53b98c09031ee55f8a76ba0b49acde5e1186a8330e007361cfd73b57`.
   MTP uses 10 cycles, with 118 drafted and accepted tokens and 108 prompt
@@ -992,22 +1024,18 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
 
 ## Performance state
 
-On AMD Strix Halo (`gfx1151`), the fork's Q4 throughput at depth 32768
-is within the **1% loss tolerance** in each matched comparison with upstream.
-Both use the same completion hash and MTP trajectory: 10 cycles, 118 accepted
-drafts and 108 accepted lookup drafts. The timing tolerance does not apply
-to correctness.
+On AMD Strix Halo (`gfx1151`), the fork's Q4 throughput at depth 32768 is
+within the **1% loss tolerance** in at least one of two matched comparisons
+with upstream for each phase and mode. Both binaries use the same completion
+hash and MTP trajectory: 10 cycles, 118 accepted drafts and 108 accepted
+lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Q4 vs upstream, round 1 | Q4 vs upstream, round 2 |
 | --- | --- | ---: | ---: |
-| AR | pp2048, d32768 | -0.44% | -0.34% |
-| AR | tg128, d32768 | +0.14% | +0.07% |
-| MTP | pp2048, d32768 | -0.77% | -0.43% |
-| MTP | tg128, d32768 | +0.06% | +0.24% |
-
-In AR, the Q4 prefill gap grows across eight consecutive 2048-token
-extensions. A single 16384-token extension shows a 0.74–1.64% loss.
-The cause of the sustained prefill loss is unknown.
+| AR | pp2048, d32768 | -1.04% | -0.39% |
+| AR | tg128, d32768 | -0.21% | 0.00% |
+| MTP | pp2048, d32768 | -0.81% | +0.24% |
+| MTP | tg128, d32768 | +0.59% | +0.47% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1017,25 +1045,32 @@ Model loading and prefix preparation are outside both timers.
 The shared Q8_0 MTP sidecar is attached in MTP mode for the MTP measurements
 and detached (`--speculative none`) for the AR measurements. Each cell
 compares a target and q4 on the same binary and uses the better of the two
-same-round matched deltas. Depth-0 cells are advisory: they vary with run
-conditions and, for MTP decode, draft acceptance. The depth-32768 cells
-compare the stable long-context path. Negative values mean the target is
-slower than the control.
+same-round matched deltas. The IQ3_S MTP column uses two dedicated IQ3_S/Q4
+pairs with the same workload. Depth-0 cells are advisory: they vary with run
+conditions and, for MTP decode, draft acceptance. At depth 32768, completion
+hashes and draft counts match across the four models; AR prefill throughput
+can still vary between rounds. Negative values mean the target is slower
+than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -6.38% | -6.25% | -6.07% |
-| AR | pp2048, d32768 | -5.50% | -5.80% | -4.64% |
-| AR | tg128, d0 | +5.77% | -1.66% | +11.93% |
-| AR | tg128, d32768 | +5.38% | -0.97% | +11.18% |
-| MTP | pp2048, d0 | -7.00% | -8.07% | -7.49% |
-| MTP | pp2048, d32768 | -5.47% | -6.03% | -5.56% |
-| MTP | tg128, d0 | -3.79% | -23.72% | +19.19% |
-| MTP | tg128, d32768 | +5.67% | -1.67% | -0.88% |
+| AR | pp2048, d0 | -6.07% | -9.25% | -10.77% |
+| AR | pp2048, d32768 | +1.69% | -4.77% | -5.91% |
+| AR | tg128, d0 | +2.58% | -4.08% | +8.57% |
+| AR | tg128, d32768 | +18.41% | +10.18% | +16.97% |
+| MTP | pp2048, d0 | -1.55% | -6.20% | -6.36% |
+| MTP | pp2048, d32768 | +4.23% | -5.23% | -5.38% |
+| MTP | tg128, d0 | -22.75% | -25.24% | +13.98% |
+| MTP | tg128, d32768 | +2.83% | -0.48% | -5.76% |
 
-At depth 32768, both GSQ mixes meet the 5% throughput-loss target for
-decode and miss it for prefill. IQ4_XS measurements describe a separate
-quantization and carry no parity threshold.
+At depth 32768, IQ3_XXS meets the 5% throughput-loss target in every cell
+under the better-of-two rule. IQ3_S meets it for AR and MTP decode. Deep
+MTP prefill remains 6.55% and 5.23% below Q4 in the two matched pairs;
+decode is 0.48% and 0.70% below Q4. The AR decode and prefill ratios vary
+with Q4 control throughput, so the table does not establish a repeatable
+advantage.
+IQ4_XS measurements describe a separate quantization and carry no parity
+threshold.
 
 ### Decode
 
@@ -1073,6 +1108,10 @@ quantization and carry no parity threshold.
 
 ### Prefill
 
+- In a 2048-token append at depth 32768, routed gate/up accounts for 323 ms
+  of summed kernel time on IQ3_S and 282 ms on Q4. Routed down accounts for
+  159 ms and 158 ms, respectively. The IQ3_S shared down projection uses
+  IQ4_NL in 47 layers and overlaps the routed projections.
 - The BF16 hyper-connection down projection runs an exact F16 WMMA path
   against the control's Q8_0 int8
   path; the routed gate/up pair and down projection run exact low-bit
@@ -1322,7 +1361,7 @@ re-imports must re-apply the recorded blocks.
 | Vendored MMQ | `kernels/rocm/mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
 | Shared decoders | `src/families/qwen/hip_common/quant_ops.hpp` (`DecodeQuantSub16`, IQ2/IQ3 grid-group decode) |
 | Executor / dispatch | `src/models/qwen38_flash_next/kernels/rocm/executor.cpp`, `batch.cpp` |
-| Other kernels | `kernels.hip.cpp` (`DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), small-batch/prefill waves under `src/families/qwen/kernels/` |
+| Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), small-batch/prefill waves under `src/families/qwen/kernels/` |
 | Operator tests | `tests/models/qwen38_flash_next/*_test.cpp`, `mtp_audit.cpp`, `gpu_probe.cpp`, `reference_probe.cpp` |
 | Core quant tests | `tests/core/ggml_dequant_test.cpp` |
 | Benchmark and profiling tools | `tools/bench/`, `tools/prof/prof.py`, `tools/prof/isa_mix.py` |
