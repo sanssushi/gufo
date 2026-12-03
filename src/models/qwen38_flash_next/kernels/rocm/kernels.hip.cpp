@@ -11515,7 +11515,7 @@ bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
                        std::size_t input_stride) {
   if (w == nullptr || x == nullptr || out == nullptr || batch == 0 || m == 0 ||
       !KQuantWmmaType(type) || k == 0 ||
-      k % quant::QuantizedBlockElements(type) != 0) {
+      k % core::QuantizedBlockElements(type) != 0) {
     return false;
   }
   if (input_stride != 0 && input_stride != k &&
@@ -11617,7 +11617,7 @@ bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
                           hipStream_t z_stream, hipEvent_t z_start) {
   if (n_tokens == 0 || (m != 16384 && m != 10240) || k != 2560 ||
       channels != 10240 || kernel != kSsmConvTaps || !KQuantWmmaType(type) ||
-      k % quant::QuantizedBlockElements(type) != 0 ||
+      k % core::QuantizedBlockElements(type) != 0 ||
       (z_stream != nullptr && m != 16384)) {
     return false;
   }

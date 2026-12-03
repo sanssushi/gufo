@@ -83,7 +83,7 @@ public:
       for (const auto dim : tensor.dims)
         elements *= dim;
       total =
-          std::max(total, gufo::quant::EncodedSizeBytes(tensor.type, elements));
+          std::max(total, gufo::core::EncodedSizeBytes(tensor.type, elements));
     }
     return total;
   }
