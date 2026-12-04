@@ -969,7 +969,7 @@ Breaking any of them silently breaks session or audit replay.
   0.85.
 - Determinism: at depth 32768 the completion SHA-256 is
   `d856f78e53b98c09031ee55f8a76ba0b49acde5e1186a8330e007361cfd73b57`.
-  MTP uses 10 cycles, with 118 drafted and accepted tokens and 108 prompt
+  MTP uses 8 cycles, with 120 drafted and accepted tokens and 110 prompt
   lookup proposals and acceptances. Depth-0 traces are advisory and follow the
   known borderline-argmax case: token ids can differ per model, per binary and
   between runs of one binary while the produced text is identical (not a
@@ -1027,15 +1027,15 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
 On AMD Strix Halo (`gfx1151`), the fork's Q4 throughput at depth 32768 is
 within the **1% loss tolerance** in at least one of two matched comparisons
 with upstream for each phase and mode. Both binaries use the same completion
-hash and MTP trajectory: 10 cycles, 118 accepted drafts and 108 accepted
+hash and MTP trajectory: 8 cycles, 120 accepted drafts and 110 accepted
 lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Q4 vs upstream, round 1 | Q4 vs upstream, round 2 |
 | --- | --- | ---: | ---: |
-| AR | pp2048, d32768 | -1.04% | -0.39% |
-| AR | tg128, d32768 | -0.21% | 0.00% |
-| MTP | pp2048, d32768 | -0.81% | +0.24% |
-| MTP | tg128, d32768 | +0.59% | +0.47% |
+| AR | pp2048, d32768 | -1.63% | -0.33% |
+| AR | tg128, d32768 | -0.75% | +0.14% |
+| MTP | pp2048, d32768 | -0.87% | -0.42% |
+| MTP | tg128, d32768 | -0.16% | -0.02% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1045,8 +1045,9 @@ Model loading and prefix preparation are outside both timers.
 The shared Q8_0 MTP sidecar is attached in MTP mode for the MTP measurements
 and detached (`--speculative none`) for the AR measurements. Each cell
 compares a target and q4 on the same binary and uses the better of the two
-same-round matched deltas. The IQ3_S MTP column uses two dedicated IQ3_S/Q4
-pairs with the same workload. Depth-0 cells are advisory: they vary with run
+same-round matched deltas; the IQ4_XS AR prefill and MTP decode
+depth-32768 cells use two adjacent IQ4_XS/Q4 pairs. Depth-0 cells are
+advisory: they vary with run
 conditions and, for MTP decode, draft acceptance. At depth 32768, completion
 hashes and draft counts match across the four models; AR prefill throughput
 can still vary between rounds. Negative values mean the target is slower
@@ -1054,19 +1055,21 @@ than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -6.07% | -9.25% | -10.77% |
-| AR | pp2048, d32768 | +1.69% | -4.77% | -5.91% |
-| AR | tg128, d0 | +2.58% | -4.08% | +8.57% |
-| AR | tg128, d32768 | +18.41% | +10.18% | +16.97% |
-| MTP | pp2048, d0 | -1.55% | -6.20% | -6.36% |
-| MTP | pp2048, d32768 | +4.23% | -5.23% | -5.38% |
-| MTP | tg128, d0 | -22.75% | -25.24% | +13.98% |
-| MTP | tg128, d32768 | +2.83% | -0.48% | -5.76% |
+| AR | pp2048, d0 | -9.85% | -7.05% | -10.11% |
+| AR | pp2048, d32768 | -6.02% | -6.82% | -4.83% |
+| AR | tg128, d0 | +13.43% | -4.43% | +23.44% |
+| AR | tg128, d32768 | +4.47% | -2.58% | +12.13% |
+| MTP | pp2048, d0 | -3.92% | -4.04% | -0.54% |
+| MTP | pp2048, d32768 | -7.04% | -0.06% | -5.25% |
+| MTP | tg128, d0 | -7.07% | -21.31% | +22.06% |
+| MTP | tg128, d32768 | -3.30% | -7.14% | -5.07% |
 
-At depth 32768, IQ3_XXS meets the 5% throughput-loss target in every cell
-under the better-of-two rule. IQ3_S meets it for AR and MTP decode. Deep
-MTP prefill remains 6.55% and 5.23% below Q4 in the two matched pairs;
-decode is 0.48% and 0.70% below Q4. The AR decode and prefill ratios vary
+At depth 32768, IQ3_XXS meets the 5% throughput-loss target for AR decode
+(+4.47%) and MTP decode (-3.30%); AR prefill is 6.02% below Q4 and MTP
+prefill 7.04% below. IQ3_S meets it for AR decode (-2.58%) and MTP prefill
+(-0.06%); AR prefill is 6.82% below Q4 and MTP decode 7.14% below. The deep
+MTP cells time the multi-row verification forward because the copied
+prompt-lookup proposals bypass the draft head. The AR prefill ratios vary
 with Q4 control throughput, so the table does not establish a repeatable
 advantage.
 IQ4_XS measurements describe a separate quantization and carry no parity
