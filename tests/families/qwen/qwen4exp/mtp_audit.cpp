@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -56,7 +57,7 @@ struct Trace {
       ffn_output, ffn_gate, ffn_shared, moe_router, moe_ids, moe_weights,
       moe_shared, moe_inject;
   q::MtpTrace spans;
-  explicit Trace(const q::Config& c)
+  explicit Trace(const q::Config& c, bool wide_inject = false)
       : norm(c.HcDim()),
         fused(c.HcDim()),
         attention(c.HcDim()),
@@ -71,6 +72,8 @@ struct Trace {
         moe_weights(c.num_experts_used),
         moe_shared(c.hidden_size),
         moe_inject(std::size_t{c.hc_count} *
+                   (wide_inject ? q::rocm::HcInjectPartsVec4(c.hidden_size)
+                                : q::rocm::HcInjectParts(c.hidden_size))),
         spans{norm,      fused,       attention,  hidden,     head,
               ffn_input, ffn_output,  ffn_gate,   ffn_shared, moe_router,
               moe_ids,   moe_weights, moe_shared, moe_inject} {}
@@ -392,6 +395,35 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
           references[sequence]->MtpStep(reference_weights, token, initial, {},
                                         &cpu.spans, &rope, &error, &gpu.spans),
           error);
+      // The device expands inject weights to F32, so this projection uses
+      // unquantized normalized activations even when the GGUF stores Q8_0.
+      std::vector<float> inject_norm(gpu.attention), inject(c.hc_count);
+      const auto* gamma = static_cast<const float*>(
+          reference_weights.block.hc_ffn.norm.data);
+      for (std::uint32_t s = 0; s < c.hc_count; ++s)
+        q::cpu::RmsNorm(
+            std::span(inject_norm)
+                .subspan(std::size_t{s} * c.hidden_size, c.hidden_size),
+            gamma + std::size_t{s} * c.hidden_size, c.rms_eps);
+      for (std::size_t row = 0; row < inject.size(); ++row)
+        inject[row] = q::cpu::DotRow(reference_weights.block.hc_ffn.inject, 0,
+                                     row, inject_norm);
+      const auto parts = q::rocm::HcInjectParts(c.hidden_size);
+      Require(gpu.moe_inject.size() == std::size_t{c.hc_count} * parts,
+              "scalar MTP trace omits inject partials");
+      std::vector<float> traced_inject(c.hc_count);
+      for (std::uint32_t s = 0; s < c.hc_count; ++s)
+        for (std::uint32_t p = 0; p < parts; ++p)
+          traced_inject[s] += gpu.moe_inject[std::size_t{s} * parts + p];
+      Compare(traced_inject, inject, "scalar-inject-trace", 2e-5);
+      std::vector<float> expected_carry(gpu.attention);
+      for (std::uint32_t s = 0; s < c.hc_count; ++s) {
+        const float scale = 2.0F * q::cpu::Sigmoid(inject[s] / c.hc_count);
+        for (std::uint32_t i = 0; i < c.hidden_size; ++i)
+          expected_carry[std::size_t{s} * c.hidden_size + i] +=
+              cpu.ffn_output[i] * scale;
+      }
+      Compare(cpu.hidden, expected_carry, "reference-f32-inject", 2e-6);
       initial = gpu.hidden;
       std::printf("MTP oracle sequence=%u step=%u image=%u\n", sequence, step,
                   sequence);
@@ -433,6 +465,81 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
         Require(candidates.ids[i] == ids[i] &&
                     candidates.logits[i] == all_logits[ids[i]],
                 "MTP candidates differ from the full output head");
+      // Table rows use the full head; the prefix row 0 comes from the draft
+      // head (a Q4_K copy when the full head is Q8_0). A one-row prefix in
+      // the table guarantees rare candidates independently of text.
+      std::vector<float> subset_logits(all_logits);
+      if (const auto& draft = device.draft_output();
+          draft.data != device.output().data) {
+        Require(draft.type == gufo::core::GgmlType::kQ4_K &&
+                    qwen4exp_mmq_quantize_q8_1(head_input, quantized, 1,
+                                               c.hidden_size, stream) == 0 &&
+                    qwen4exp_mmq_q4_K_dense_vec_preq(
+                        draft.data, quantized, logits, 1, 1, c.hidden_size,
+                        stream) == 0,
+                "draft prefix oracle projection failed");
+        Hip(hipMemcpyAsync(subset_logits.data(), logits, sizeof(float),
+                           hipMemcpyDeviceToHost, stream));
+        Hip(hipStreamSynchronize(stream));
+      }
+      std::vector<std::int32_t> table(q::kMtpCandidates + 17);
+      for (std::size_t i = 0; i < table.size(); ++i)
+        table[i] = static_cast<std::int32_t>(
+            gufo::speculative::kDraftVocabPrefix +
+            (i * 7919 + step * 31 + sequence) %
+                (c.vocab_size - gufo::speculative::kDraftVocabPrefix));
+      table.front() = c.vocab_size - 1;
+      for (auto* session : {sessions[sequence].get(), serial[sequence].get()})
+        Require(exec.AppendDraftRows(*session, 0, table, &error), error);
+      table.resize(q::kMtpCandidates);
+      if (step % 2)
+        std::reverse(table.begin(), table.end());
+      for (auto* session : {sessions[sequence].get(), serial[sequence].get()})
+        Require(exec.ClearDraftRows(*session, 0, &error) &&
+                    exec.AppendDraftRows(*session, 0, table, &error),
+                error);
+      std::vector<std::uint32_t> subset{0};
+      subset.insert(subset.end(), table.begin(), table.end());
+      std::stable_sort(subset.begin(), subset.end(), [&](auto a, auto b) {
+        return subset_logits[a] > subset_logits[b];
+      });
+      const auto check_table = [&](const q::MtpCandidateLogits& actual,
+                                   std::int32_t token) {
+        Require(actual.size == q::kMtpCandidates &&
+                    token == static_cast<std::int32_t>(subset.front()),
+                "draft table argmax differs from full projection");
+        for (std::size_t i = 0; i < actual.size; ++i)
+          Require(actual.ids[i] == subset[i] &&
+                      actual.logits[i] == subset_logits[subset[i]],
+                  "draft table IDs or scores differ from full projection");
+      };
+      for (const unsigned width : {1U, 2U}) {
+        for (const bool mixed : {false, true}) {
+          std::array<q::MtpCandidateLogits, 2> subset_candidates;
+          std::array<std::int32_t, 2> subset_tokens{};
+          std::array<q::rocm::Executor::MtpHeadItem, 2> heads{{
+              {sessions[sequence].get(),
+               {.token = &subset_tokens[0],
+                .candidates = &subset_candidates[0],
+                .draft_subset = true}},
+              {serial[sequence].get(),
+               {.token = &subset_tokens[1],
+                .candidates = &subset_candidates[1],
+                .draft_subset = !mixed}},
+          }};
+          Require(exec.MtpHeads(std::span(heads).first(width), &error), error);
+          check_table(subset_candidates[0], subset_tokens[0]);
+          if (width == 2 && !mixed)
+            check_table(subset_candidates[1], subset_tokens[1]);
+          if (width == 2 && mixed)
+            Require(subset_candidates[1].ids == candidates.ids &&
+                        subset_candidates[1].logits == candidates.logits,
+                    "table peer changed the full-head candidates");
+        }
+      }
+      std::puts(
+          "MTP draft table: real row scores, rare IDs, masked slots and "
+          "scalar/all-small/mixed heads exact");
       next[sequence] = candidates.ids[0];
     }
   }
@@ -616,7 +723,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
           Compare(actual, expected, stage, 0.0);
         }
       };
-      Trace full_row(c), tail_row(c);
+      Trace full_row(c, true), tail_row(c, true);
       q::MtpCandidateLogits expected, actual;
       Require(
           exec.MtpForward(*full, tokens, 0,
@@ -662,8 +769,9 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
     std::puts("MTP catch-up: full/tail candidates and recursive stages exact");
   }
   std::puts(
-      "MTP oracle PASS: full-width norm, byte-exact split, attention, "
-      "recursive carry, full output head, image IDs and independent batches");
+      "MTP oracle PASS: full-width norm, byte-exact split, attention, FFN "
+      "mix, FFN gate, FFN shared, FFN experts, scalar inject trace, recursive "
+      "carry, full output head, image IDs and independent batches");
 }
 
 // Model-level cost calibration. Restore identical real states for every
