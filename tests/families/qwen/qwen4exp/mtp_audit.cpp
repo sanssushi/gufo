@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -227,12 +228,17 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       Hip(hipMemcpyAsync(head_input, gpu.head.data(),
                          gpu.head.size() * sizeof(float), hipMemcpyHostToDevice,
                          stream));
-      Require(qwen4exp_mmq_quantize_q8_1(head_input, quantized, 1,
-                                         c.hidden_size, stream) == 0 &&
-                  qwen4exp_mmq_q8_0_dense_vec_preq(
-                      device.output().data, nullptr, quantized, logits,
-                      c.vocab_size, 1, c.hidden_size, stream) == 0,
       const bool q8_head = device.output().type == gufo::core::GgmlType::kQ8_0;
+      Require(q8_head
+                  ? (qwen4exp_mmq_quantize_q8_1(head_input, quantized, 1,
+                                                c.hidden_size, stream) == 0 &&
+                     qwen4exp_mmq_q8_0_dense_vec_preq(
+                         device.output().data, nullptr, quantized, logits,
+                         c.vocab_size, 1, c.hidden_size, stream) == 0)
+                  : qwen4exp_mmq_dense_vec(
+                        static_cast<int>(device.output().type),
+                        device.output().data, head_input, logits, c.vocab_size,
+                        1, c.hidden_size, stream) == 0,
               "full vocabulary oracle projection failed");
       Hip(hipMemcpyAsync(all_logits.data(), logits,
                          all_logits.size() * sizeof(float),
@@ -250,6 +256,67 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
         Require(candidates.ids[i] == ids[i] &&
                     candidates.logits[i] == all_logits[ids[i]],
                 "MTP candidates differ from full Q8 head");
+      // Table rows use the full head; the prefix row 0 comes from the draft
+      // head (a Q4_K copy when the full head is Q8_0). A one-row prefix in
+      // the table guarantees rare candidates independently of text.
+      if (const auto& draft = device.draft_output();
+          draft.data != device.output().data) {
+        Require(draft.type == gufo::core::GgmlType::kQ4_K &&
+                    qwen4exp_mmq_q4_K_dense_vec_preq(
+                        draft.data, quantized, logits, 1, 1, c.hidden_size,
+                        stream) == 0,
+      std::vector<std::int32_t> table(q::kMtpCandidates + 17);
+      for (std::size_t i = 0; i < table.size(); ++i)
+        table[i] = static_cast<std::int32_t>(
+      table.front() = c.vocab_size - 1;
+      for (auto* session : {sessions[sequence].get(), serial[sequence].get()})
+        Require(exec.AppendDraftRows(*session, 0, table, &error), error);
+      table.resize(q::kMtpCandidates);
+      if (step % 2)
+        std::reverse(table.begin(), table.end());
+      for (auto* session : {sessions[sequence].get(), serial[sequence].get()})
+        Require(exec.ClearDraftRows(*session, 0, &error) &&
+                    exec.AppendDraftRows(*session, 0, table, &error),
+                error);
+      std::vector<std::uint32_t> subset{0};
+      subset.insert(subset.end(), table.begin(), table.end());
+      std::stable_sort(subset.begin(), subset.end(), [&](auto a, auto b) {
+      });
+      const auto check_table = [&](const q::MtpCandidateLogits& actual,
+                                   std::int32_t token) {
+        Require(actual.size == q::kMtpCandidates &&
+                    token == static_cast<std::int32_t>(subset.front()),
+                "draft table argmax differs from full projection");
+        for (std::size_t i = 0; i < actual.size; ++i)
+          Require(actual.ids[i] == subset[i] &&
+                  "draft table IDs or scores differ from full projection");
+      };
+      for (const unsigned width : {1U, 2U}) {
+        for (const bool mixed : {false, true}) {
+          std::array<q::MtpCandidateLogits, 2> subset_candidates;
+          std::array<std::int32_t, 2> subset_tokens{};
+          std::array<q::rocm::Executor::MtpHeadItem, 2> heads{{
+              {sessions[sequence].get(),
+               {.token = &subset_tokens[0],
+                .candidates = &subset_candidates[0],
+                .draft_subset = true}},
+              {serial[sequence].get(),
+               {.token = &subset_tokens[1],
+                .candidates = &subset_candidates[1],
+                .draft_subset = !mixed}},
+          }};
+          Require(exec.MtpHeads(std::span(heads).first(width), &error), error);
+          check_table(subset_candidates[0], subset_tokens[0]);
+          if (width == 2 && !mixed)
+            check_table(subset_candidates[1], subset_tokens[1]);
+          if (width == 2 && mixed)
+            Require(subset_candidates[1].ids == candidates.ids &&
+                        subset_candidates[1].logits == candidates.logits,
+                    "table peer changed the full-head candidates");
+        }
+      std::puts(
+          "MTP draft table: real row scores, rare IDs, masked slots and "
+          "scalar/all-small/mixed heads exact");
       next[sequence] = candidates.ids[0];
     }
   }
