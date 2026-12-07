@@ -1951,6 +1951,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
           const std::size_t half_offset =
               (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
               (dim_tile * 16) + sub;
+        } else {
           out[offset] = value;
       }
     }
