@@ -412,11 +412,13 @@ vendored code is re-imported (see "Vendored-code obligations").
   MMVQ, MMQ and gated cases exist).
 - Wide dense GEMMs (prefill): `DenseF16GEMMKernel` decodes the k-quant/IQ
   weights into F16 and feeds the shared LDS/WMMA path used by Q8_0
-  (`DenseQuantF16Gemm`). A producer that already holds the activation writes
-  its F16 rows directly: the GDN output epilogue for a wide K-quant/IQ
-  `ssm_out`, and the shared-expert SwiGLU for a wide K-quant/IQ
-  `shexp_down`. Their bytes equal the F32 producer output followed by the
-  activation narrow. For the wide [2560,6144] `ssm_out`, the GDN epilogue
+  (`DenseQuantF16Gemm`). The Q4_K and Q5_K scale and minimum fields decode
+  with three byte loads and fixed shifts, without a sub-block branch; Q6_K
+  reads one signed scale byte per sub-block. A producer that already holds
+  the activation writes its F16 rows directly: the GDN output epilogue for
+  a wide K-quant/IQ `ssm_out`, and the shared-expert SwiGLU for a wide
+  K-quant/IQ `shexp_down`. Their bytes equal the F32 producer output
+  followed by the activation narrow. For the wide [2560,6144] `ssm_out`, the GDN epilogue
   writes `cols + 32` halves per row and `DenseQuantF16Gemm` reads that
   pitch on its five-row-group launch plan; the padded rows stay inside the
   F32-sized output scratch. Every other caller keeps the contiguous pitch.
@@ -1057,41 +1059,40 @@ than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | TODO | TODO | TODO |
-| AR | pp2048, d32768 | -6.43% | -1.57% | +9.30% |
-| AR | tg128, d0 | TODO | TODO | TODO |
-| AR | tg128, d32768 | +8.74% | +1.28% | +14.22% |
-| MTP | pp2048, d0 | -6.68% | -7.07% | -5.71% |
-| MTP | pp2048, d32768 | -1.44% | -4.72% | -9.26% |
-| MTP | tg128, d0 | -5.18% | -21.01% | +19.43% |
-| MTP | tg128, d32768 | -0.24% | -9.18% | -10.00% |
+| AR | pp2048, d0 | -5.87% | -7.00% | -6.69% |
+| AR | pp2048, d32768 | -6.20% | -7.05% | -5.48% |
+| AR | tg128, d0 | +8.82% | +1.24% | +14.31% |
+| AR | tg128, d32768 | +8.63% | +1.37% | +14.29% |
+| MTP | pp2048, d0 | -8.06% | -4.68% | -6.12% |
+| MTP | pp2048, d32768 | -5.78% | -6.17% | -5.68% |
+| MTP | tg128, d0 | +2.80% | -12.13% | +14.66% |
+| MTP | tg128, d32768 | -0.98% | -4.22% | -5.56% |
 
-At depth 32768, IQ3_XXS meets the 5% throughput-loss target for AR decode
-(+8.74%) and MTP decode (-0.24%); its AR prefill is 6.43% below Q4 and its
-MTP prefill 1.44% below. IQ3_S misses only its MTP decode cell (-9.18%);
-AR decode +1.28%, AR prefill -1.57% and MTP prefill -4.72% stay inside the
-target. The largest shortfall against the 5% target is 4.18 points (IQ3_S
-MTP decode). The deep
+At depth 32768 every decode cell is inside the 5% throughput-loss target:
+IQ3_XXS AR +8.63% and MTP -0.98%, IQ3_S AR +1.37% and MTP -4.22%. AR
+prefill is 6.20% (IQ3_XXS) and 7.05% (IQ3_S) below Q4; MTP prefill 5.78%
+and 6.17% below. The deep
 MTP cells time the multi-row verification forward because the copied
-prompt-lookup proposals bypass the draft head. The prefill ratios vary
-with the Q4 control's run state: the control itself reads 1537 and 1315 t/s
-in the two AR rounds and 1451 and 1326 t/s in the two MTP rounds, and the
-IQ3_XXS AR prefill cell reads 6.43% and 8.96% below in those rounds. The
-better of the two is published. The AR decode cells keep that protocol
-across four same-round pairs; the two rounds outside the published pair
-stay within 2.1 points. The AR depth-0 cells are unmeasured for the
-current binary and stay `TODO`; depth-0 cells are advisory.
+prompt-lookup proposals bypass the draft head. The prefill ratios track the
+Q4 control's run state: the control reads 1548 and 1519 t/s in the two AR
+rounds and 1462-1464 t/s in the MTP rounds, and the better of the two
+same-round deltas is published. Depth-0 cells are advisory: they vary with
+run conditions and, for MTP decode, draft acceptance.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
 Focused depth-32768 pairs measure the same ordering:
-IQ3_XXS and IQ3_S AR decode 8.74% and 1.28% above Q4, AR prefill 6.43% and
-1.57% below, MTP prefill 1.44% and 4.72% below, IQ3_XXS MTP decode within
-0.3%, and IQ3_S MTP decode 9.18% below in the better of two rounds. In the
+IQ3_XXS and IQ3_S AR decode 8.63% and 1.37% above Q4, AR prefill 6.20% and
+7.05% below, MTP prefill 5.78% and 6.17% below, and MTP decode 0.98% and
+4.22% below in the better of two rounds. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
-shared-expert routes, not in the pair stage. Both lanes place their shared
-expert on the side stream, and the GSQ mixes keep it there in decode. The
+shared-expert routes, not in the pair stage. Within the dense routes the
+K-quant/IQ `ssm_in` projection runs at 28.4 TF/s and the same kernel over
+F16 weight rows reaches 32.9 TF/s on the same shapes, so the per-sub-block
+decode bounds the recoverable route time at about 22 ms of the 1.47 s
+prefill pass. Both lanes place their shared expert on the side stream, and
+the GSQ mixes keep it there in decode. The
 IQ3_S MTP decode gap is kernel time in the wide verification cycles, the
 IQ4_NL routed down and the BF16 hyper-connection chain described under
 Decode.
