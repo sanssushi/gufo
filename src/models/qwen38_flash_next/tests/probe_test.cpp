@@ -91,40 +91,41 @@ void CheckExpertFormats() {
 }
 
 void CheckIgnoredTensors() {
-  const std::vector<Tensor> trunk = {
-      {"blk.0.ffn_gate_exps.weight", GgmlType::kQ4_K},
-      {"blk.47.ffn_down_exps.weight", GgmlType::kQ8_0}};
-  for (const auto* name :
-       {"blk.48.ffn_gate_exps.weight",  // Appended MTP layer.
-        "blk.49.ffn_up_exps.weight",    // Beyond the model's layer count.
-        "blk.4294967296.ffn_gate_exps.weight",
-        "blk.00.ffn_gate_exps.weight",  // Noncanonical layer spelling.
-        "blk.-1.ffn_gate_exps.weight", "blk.+0.ffn_gate_exps.weight",
-        "blk..ffn_gate_exps.weight", "blk.", "other.blk.0.ffn_gate_exps.weight",
-        "blk.0.ffn_gate_exps.weight.extra", "blk.0.extra.ffn_gate_exps.weight",
-        "per_layer_token_embd.weight"}) {
-    auto tensors = trunk;
-    tensors.emplace_back(name, GgmlType::kIQ4_NL);
-    Require(Probe(tensors), "unused tensor incorrectly declined the trunk");
-  }
-  Require(Probe({{"blk.47.ffn_up_exps.weight", GgmlType::kF16}}, 48, 1),
-          "appended layer was not excluded from block_count");
-  Require(
-      !Probe({{"blk.47.ffn_up_exps.weight", GgmlType::kF16}}, 48, std::nullopt),
-      "absent nextn metadata incorrectly excluded the final trunk layer");
+    const std::vector<Tensor> trunk = {
+        {"blk.0.ffn_gate_exps.weight", GgmlType::kQ4_K},
+        {"blk.47.ffn_down_exps.weight", GgmlType::kQ8_0}};
+    for (const auto* name :
+         {"blk.48.ffn_gate_exps.weight",  // Appended MTP layer.
+          "blk.49.ffn_up_exps.weight",    // Beyond the model's layer count.
+          "blk.4294967296.ffn_gate_exps.weight",
+          "blk.00.ffn_gate_exps.weight",  // Noncanonical layer spelling.
+          "blk.-1.ffn_gate_exps.weight", "blk.+0.ffn_gate_exps.weight",
+          "blk..ffn_gate_exps.weight", "blk.",
+          "other.blk.0.ffn_gate_exps.weight",
+          "blk.0.ffn_gate_exps.weight.extra",
+          "blk.0.extra.ffn_gate_exps.weight", "per_layer_token_embd.weight"}) {
+      auto tensors = trunk;
+      tensors.emplace_back(name, GgmlType::kIQ4_NL);
+      Require(Probe(tensors), "unused tensor incorrectly declined the trunk");
+    }
+    Require(Probe({{"blk.47.ffn_up_exps.weight", GgmlType::kF16}}, 48, 1),
+            "appended layer was not excluded from block_count");
+    Require(!Probe({{"blk.47.ffn_up_exps.weight", GgmlType::kF16}}, 48,
+                   std::nullopt),
+            "absent nextn metadata incorrectly excluded the final trunk layer");
 }
 
 void CheckMetadata() {
-  Require(!Probe({}, 49, 1, "qwen3"), "unrelated architecture claimed");
-  Require(Probe({}, 49, 1, "qwen4exp", 2560), "Flash-Next's width declined");
-  Require(!Probe({}, 41, 1, "qwen4exp", 2048),
-          "Qwen4-35B-A3B (its own extension) claimed");
-  Require(!Probe({}, std::nullopt), "missing block_count claimed");
-  Require(!Probe({}, 0, 0), "zero block_count claimed");
-  Require(!Probe({}, 48, 48), "empty trunk claimed");
-  Require(!Probe({}, 48, 49), "nextn count underflowed");
-  // The probe chooses a provider; the loader still diagnoses missing tensors.
-  Require(Probe({}), "probe unexpectedly required complete weights");
+    Require(!Probe({}, 49, 1, "qwen3"), "unrelated architecture claimed");
+    Require(Probe({}, 49, 1, "qwen4exp", 2560), "Flash-Next's width declined");
+    Require(!Probe({}, 41, 1, "qwen4exp", 2048),
+            "Qwen4-35B-A3B (its own extension) claimed");
+    Require(!Probe({}, std::nullopt), "missing block_count claimed");
+    Require(!Probe({}, 0, 0), "zero block_count claimed");
+    Require(!Probe({}, 48, 48), "empty trunk claimed");
+    Require(!Probe({}, 48, 49), "nextn count underflowed");
+    // The probe chooses a provider; the loader still diagnoses missing tensors.
+    Require(Probe({}), "probe unexpectedly required complete weights");
 }
 
 }  // namespace

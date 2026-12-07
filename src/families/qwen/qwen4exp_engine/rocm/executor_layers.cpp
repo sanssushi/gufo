@@ -421,8 +421,6 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   if (!MatrixRows(n_tokens) && (upstream_bf16 || w.type != GgmlType::kBF16 ||
                                 w.rows < kDecodeGemvMaxRows)) {
-  if (!MatrixRows(n_tokens) && (upstream_bf16 || w.type != GgmlType::kBF16 ||
-                                w.rows < kDecodeGemvMaxRows)) {
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
     return true;

@@ -17,8 +17,6 @@
 
 namespace qfn = gufo::models::qwen4exp;
 
-
-
 /// Serializes a complete `qwen4exp` trunk GGUF image in memory. Payload
 /// bytes are never written: the image is stored in a sparse file sized for
 /// the reader's extent checks, and the loader only reads headers.
@@ -333,57 +331,58 @@ struct Role {
 /// maps use them.
 const std::vector<Role>& Roles() {
   static const std::vector<Role> roles = {
-      {"blk.0.attn_qkv.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
-        GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
-        GgmlType::kF32}},
-      {"blk.3.attn_q.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
-        GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
-        GgmlType::kF32}},
-      {"blk.0.ssm_out.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
-        GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
-        GgmlType::kF32}},
-      {"blk.1.ple_key.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
-        GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
-        GgmlType::kF32}},
-      {"blk.0.ffn_gate_exps.weight",
-       {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kQ5_1,
-        GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ2_0, GgmlType::kIQ2_XXS,
-        GgmlType::kIQ3_S, GgmlType::kIQ4_XS}},
-      {"blk.0.ffn_down_exps.weight",
-      {"blk.0.ffn_gate_shexp.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
-        GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kIQ4_NL, GgmlType::kQ2_0,
-        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
-      {"blk.0.ffn_down_shexp.weight",
-       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ2_0, GgmlType::kBF16,
-        GgmlType::kF16, GgmlType::kF32}},
-      {"token_embd.weight",
-       {GgmlType::kQ8_0, GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kQ6_K,
-        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
-      {"output.weight",
-       {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kBF16,
-        GgmlType::kF16, GgmlType::kF32}},
-      {"blk.0.ffn_gate_inp.weight", {GgmlType::kF32, GgmlType::kBF16}},
-      {"blk.0.ffn_gate_inp_shexp.weight", {GgmlType::kF32, GgmlType::kBF16}},
-      {"blk.0.hc_attn_down.weight",
-       {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
-      {"blk.0.hc_attn_up.weight",
-       {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
-      {"blk.0.hc_attn_inject.weight",
-       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16}},
-      {"blk.0.ssm_alpha.weight",
-       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0}},
-      {"blk.1.ple_conv1d.weight",
-       {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16}},
-      {"per_layer_token_embd.weight",
-       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kBF16}},
-      {"blk.0.hc_attn_norm.weight", {GgmlType::kF32}},
-      {"blk.3.attn_q_norm.weight", {GgmlType::kF32}},
-  };
+    {"blk.0.attn_qkv.weight",
+     {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+      GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
+      GgmlType::kF32}},
+    {"blk.3.attn_q.weight",
+     {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+      GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
+      GgmlType::kF32}},
+    {"blk.0.ssm_out.weight",
+     {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+      GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
+      GgmlType::kF32}},
+    {"blk.1.ple_key.weight",
+     {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+      GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kBF16, GgmlType::kF16,
+      GgmlType::kF32}},
+    {"blk.0.ffn_gate_exps.weight",
+     {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kQ5_1,
+      GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ2_0, GgmlType::kIQ2_XXS,
+      GgmlType::kIQ3_S, GgmlType::kIQ4_XS}},
+    {
+        "blk.0.ffn_down_exps.weight",
+        {"blk.0.ffn_gate_shexp.weight",
+         {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+          GgmlType::kIQ4_XS, GgmlType::kIQ3_S, GgmlType::kIQ4_NL,
+          GgmlType::kQ2_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
+        {"blk.0.ffn_down_shexp.weight",
+         {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ2_0, GgmlType::kBF16,
+          GgmlType::kF16, GgmlType::kF32}},
+        {"token_embd.weight",
+         {GgmlType::kQ8_0, GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kQ6_K,
+          GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
+        {"output.weight",
+         {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kBF16,
+          GgmlType::kF16, GgmlType::kF32}},
+        {"blk.0.ffn_gate_inp.weight", {GgmlType::kF32, GgmlType::kBF16}},
+        {"blk.0.ffn_gate_inp_shexp.weight", {GgmlType::kF32, GgmlType::kBF16}},
+        {"blk.0.hc_attn_down.weight",
+         {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
+        {"blk.0.hc_attn_up.weight",
+         {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32}},
+        {"blk.0.hc_attn_inject.weight",
+         {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16}},
+        {"blk.0.ssm_alpha.weight",
+         {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0}},
+        {"blk.1.ple_conv1d.weight",
+         {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16}},
+        {"per_layer_token_embd.weight",
+         {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kBF16}},
+        {"blk.0.hc_attn_norm.weight", {GgmlType::kF32}},
+        {"blk.3.attn_q_norm.weight", {GgmlType::kF32}},
+    };
   return roles;
 }
 
@@ -445,7 +444,6 @@ void CheckRoleClassNegatives(const Image& base,
               << " rejected: " << result.error << '\n';
   }
 }
-
 
 int main() {
   try {
