@@ -1240,7 +1240,20 @@ Decode.
   MALL, which is the locality the bounded row-slice sweep uses. The
   sweep is separate from this rejected sort-and-scatter route and changes
   only the order in which the plain two-row token-order waves visit row
-  blocks.
+  blocks. At the 32-token verification width the same route measures 9.8%
+  shorter IQ4_NL down kernels and 8.4% shorter mixed down stage (2.36% over
+  the eight-cycle trajectory); the whole-request rounds measured no gain, so
+  the stage saving does not reach request time.
+- A grouped down launch for the routed IQ4_NL down projection consumes the
+  compact expert list and decodes each 16-weight fragment once per group.
+  The 32-token verification width holds 127-134 distinct experts in 320 slot
+  rows, so a group averages 2.5 rows; the grouped loop measures 3.7% faster
+  at that width, 0.6% slower at 33 tokens and 10.4% slower at 16 tokens.
+  A fragment dot rounds one multiply differently from the scalar
+  function-pointer dot (1-4 ULP) unless the final multiply stays separate
+  from the accumulator. At 64 tokens a group averages 4.5 rows and the
+  grouped loop measures 27.3% faster, but no verification width reaches it.
+  The eight-warp token-order block with the 256-row slice stays.
 - Dense multi-token fragment reuse: the compiler already hoists each weight
   fragment's decode out of the token loop. The main loop is a constant
   decode base plus a per-token dot cost (Q4_K 84 + 53 per token, IQ3_S
