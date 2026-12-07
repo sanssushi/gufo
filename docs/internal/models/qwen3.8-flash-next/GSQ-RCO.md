@@ -1116,7 +1116,7 @@ Decode.
   182 GB/s). Its two-rows-per-wave form reaches 116 GB/s with a cold cache;
   the faster double-tile variant is not worth the extra code.
 - Deep MTP verification: verification chains of up to eight rows take the
-  single-session mixer; longer chains (the copied-32K trajectory uses 8, 16
+  single-session mixer; longer chains (the copied-32K trajectory reaches 16
   and 32 rows) take the batch mixer, which runs the combine, BF16 down,
   SiLU, BF16 up and mix epilogue as separate kernels at every width. Those
   launches are hidden behind the GPU work: a graph replay of the same chain
