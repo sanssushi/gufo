@@ -396,6 +396,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   // views and the producer bookkeeping.
   const Scratch base = s_;
   const auto xn_half = xn_half_;
+  const auto xn_half_pitch = xn_half_pitch_;
   const auto inject_parts = inject_parts_;
   const auto inject_fused = inject_fused_;
   const auto q8_slot = q8_slot_;
@@ -434,7 +435,8 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
       {s_.inject,
        kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
   if (xn_half) {
-    parked.push_back({s_.xn_half, kParked * c.HcDim() * sizeof(__half)});
+    const auto pitch = xn_half_pitch != 0 ? xn_half_pitch : c.HcDim();
+    parked.push_back({s_.xn_half, kParked * pitch * sizeof(__half)});
     parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
   } else {
     parked.push_back({s_.xn, kParked * c.HcDim() * sizeof(float)});
@@ -446,6 +448,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   if (hook_park_ == nullptr) {
     const std::size_t most =
         kParked * (c.HcDim() * (sizeof(float) + sizeof(__half)) +
+                   hc_norm_pad_ * sizeof(__half) +
                    c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
                    c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
         Q8TiledBytes(kParked, c.HcDim());
@@ -490,6 +493,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
     at += p.bytes;
   }
   xn_half_ = xn_half;
+  xn_half_pitch_ = xn_half_pitch;
   inject_parts_ = inject_parts;
   inject_fused_ = inject_fused;
   q8_slot_ = q8_slot;
@@ -642,15 +646,21 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    // A layer whose mixed read is a drafter feature keeps its F32 copy.
+    // The K-quant/IQ projections and 16-bit alpha/beta/indexer matrices read
+    // the same producer-written F16 rows as the Q8_0 stacks' F16 route. A
+    // linear layer whose mixed read is a drafter feature keeps its F32 copy.
     const bool half_only =
-        WideProjections(n) && n <= options_.max_batch && l.linear &&
-        !(options_.dflash2_mixed && DflashLayer(il)) &&
-        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
-        l.ssm_alpha_beta.cols == l.ssm_in.cols;
+WideProjections(n) && n <= options_.max_batch &&
+        ((l.linear && !(options_.dflash2_mixed && DflashLayer(il)) &&
+          DenseF16Route(l.ssm_in, n) &&
+          l.ssm_alpha_beta.type == GgmlType::kF16 &&
+          l.ssm_alpha_beta.cols == l.ssm_in.cols) ||
+         (c.hidden_size <= model_->max_half_cols() &&
+          AttentionUsesMixedHalf(l)));
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-    const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
-                                n, error_msg, half_only);
+    const bool mixed_ok =
+        HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
+              half_only, false, AttentionUsesMixedQ8(l));
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
@@ -688,8 +698,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
             ? (c.IsPleLayer(il + 1) ? nullptr
                                     : layers[il + 1].hc_attn.norm.f32())
             : nullptr;
-    const float* next_inject =
+    const void* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+    const WeightType next_inject_type = next_norm != nullptr
+                                            ? InjectType(layers[il + 1].hc_attn)
+                                            : WeightType::kF32;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and each checkpoint's frontier row consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
@@ -702,17 +715,22 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
-      // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
-                          rows <= options_.max_batch &&
-                          l.router.type == GgmlType::kF16 &&
-                          l.shexp_gate.type == GgmlType::kQ8_0 &&
-                          l.shexp_up.type == GgmlType::kQ8_0;
+      // experts) and tiled Q8 rows (shared expert). The GSQ mixes' BF16
+      // router and K-quant/IQ shared-expert pair read those same F16 rows.
+      const bool no_f32 =
+          prefill_phase && defer_residual_ && rows <= options_.max_batch &&
+          ((l.router.type == GgmlType::kF16 &&
+            l.shexp_gate.type == GgmlType::kQ8_0 &&
+            l.shexp_up.type == GgmlType::kQ8_0) ||
+           (c.hidden_size <= model_->max_half_cols() && MoeUsesMixedHalf(l)));
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+              MixerNormUsesQ8(l.hc_ffn), MixerNormUsesQ8_1(l.hc_ffn),
+              InjectType(l.hc_ffn), MixerNormPadded(l.hc_ffn, rows, c),
               &l.hc_ffn);
       mix_next_ = &l.router;
-      const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
-                                  rows, error_msg, false, no_f32);
+      const bool mixed_ok =
+          HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
+                false, no_f32, MoeUsesMixedQ8(l));
       mix_next_ = nullptr;
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
@@ -732,6 +750,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
       Combine(s_.res, next_norm, rows, next_inject,
+              next_norm != nullptr && MixerNormUsesQ8(layers[il + 1].hc_attn),
+              next_norm != nullptr && MixerNormUsesQ8_1(layers[il + 1].hc_attn),
+              next_inject_type,
+              next_norm != nullptr &&
+                  MixerNormPadded(layers[il + 1].hc_attn, rows, c),
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
       return true;
     };
@@ -2388,8 +2411,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     if (!Dense(l.attn_out, s_.ctx, s_.block_out, tail_rows, error_msg))
       return false;
   }
-  // A trace reads the residual before the mixer.
   Combine(s_.mtp_res, l.hc_ffn.norm.f32(), tail_rows, nullptr,
+          MixerNormUsesQ8(l.hc_ffn), MixerNormUsesQ8_1(l.hc_ffn),
+          WeightType::kF32, MixerNormPadded(l.hc_ffn, tail_rows, c),
           trace == nullptr ? &l.hc_ffn : nullptr);
   if (trace && !copy_trace(s_.mtp_res + tail_last, trace->attention))
     return false;

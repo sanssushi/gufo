@@ -745,6 +745,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       }
     }
   }
+  // Reserve the padded norm pitch before allocating its storage.
+  const bool bf16_hc_down =
+      std::ranges::any_of(model.layers(), [&](const DeviceLayer& l) {
+        return (l.hc_attn.down.type == GgmlType::kBF16 &&
+                l.hc_attn.down.rows == 320 &&
+                l.hc_attn.down.cols == c.HcDim()) ||
+               (l.hc_ffn.down.type == GgmlType::kBF16 &&
+                l.hc_ffn.down.rows == 320 && l.hc_ffn.down.cols == c.HcDim());
+      });
+  e->hc_norm_pad_ = bf16_hc_down && c.hc_count == 4 && c.HcDim() == 10240 &&
+                            c.hc_low_rank == 320
+                        ? 32
+                        : 0;
   const std::size_t hc_dim = c.HcDim();
   const std::size_t hidden = c.hidden_size;
   const std::size_t slots = T * c.num_experts_used;
@@ -1075,7 +1088,8 @@ bool Executor::CarveRowScratch(
                       bytes(T * hc_dim * sizeof(std::uint16_t)))
                 : nullptr;
   s.xn = f32(T * hc_dim);
-  s.xn_half = static_cast<__half*>(bytes(T * hc_dim * sizeof(__half)));
+  s.xn_half =
+      static_cast<__half*>(bytes(T * (hc_dim + hc_norm_pad_) * sizeof(__half)));
   s.xn_q8t = bytes(Q8TiledBytes(T, hc_dim));
   s.lo = f32(T * c.hc_low_rank);
   s.mixed = f32(T * hidden);

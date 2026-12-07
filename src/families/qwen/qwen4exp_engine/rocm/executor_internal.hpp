@@ -155,6 +155,37 @@ inline bool UnpaddedQ8(std::uint32_t k) {
       return rows <= 6;
     default:
       return true;
+  return m.inject.type == GgmlType::kBF16 ? WeightType::kBF16
+                                          : WeightType::kF32;
+  return m.down.type == GgmlType::kQ8_0;
+  return Q8DenseType(m.down.type);
+  return rows >= 1024 && c.hc_count == 4 && c.hc_low_rank == 320 &&
+         c.HcDim() == 10240 && m.down.type == GgmlType::kBF16 &&
+         m.down.rows == 320 && m.down.cols == 10240;
+  return l.ssm_in.type == GgmlType::kQ8_0 ||
+         l.ssm_qkv.type == GgmlType::kQ8_0 ||
+         l.ssm_gate.type == GgmlType::kQ8_0 ||
+         l.attn_qkv.type == GgmlType::kQ8_0 ||
+         l.attn_q.type == GgmlType::kQ8_0 || l.attn_k.type == GgmlType::kQ8_0 ||
+         l.attn_v.type == GgmlType::kQ8_0;
+  return l.router.type == GgmlType::kQ8_0 ||
+         l.shexp_gate.type == GgmlType::kQ8_0 ||
+         l.shexp_up.type == GgmlType::kQ8_0;
+  return KQuantWmmaType(type);
+  return type == GgmlType::kF16 || type == GgmlType::kBF16;
+  if (l.linear) {
+    if (!HalfRows(l.ssm_alpha_beta.type)) {
+    if (!l.ssm_in.empty()) {
+      return QuantF16Rows(l.ssm_in.type);
+    return QuantF16Rows(l.ssm_qkv.type) && QuantF16Rows(l.ssm_gate.type);
+  if (!l.attn_qkv.empty()) {
+    if (!QuantF16Rows(l.attn_qkv.type)) {
+  } else if (!QuantF16Rows(l.attn_q.type) || !QuantF16Rows(l.attn_k.type) ||
+             !QuantF16Rows(l.attn_v.type)) {
+  return (l.indexer_k.empty() || HalfRows(l.indexer_k.type)) &&
+         (l.indexer_q.empty() || HalfRows(l.indexer_q.type));
+  return HalfRows(l.router.type) && QuantF16Rows(l.shexp_gate.type) &&
+         QuantF16Rows(l.shexp_up.type);
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 inline constexpr std::uint32_t kAttnSplits = 8;
 /// The dense F16 WMMA routes' weight rows: Q8_0 codes, or a BF16 projection
@@ -267,9 +298,11 @@ inline int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
 }
 
 /// A mixer's F32 inject weights, which its combine can apply (see Combine).
-inline const float* InjectWeights(const DeviceMixer& m) {
-  return !m.inject.empty() && m.inject.type == GgmlType::kF32 ? m.inject.f32()
-                                                              : nullptr;
+inline const void* InjectWeights(const DeviceMixer& m) {
+  return !m.inject.empty() && (m.inject.type == GgmlType::kF32 ||
+                               m.inject.type == GgmlType::kBF16)
+             ? m.inject.data
+             : nullptr;
 }
 
 }  // namespace executor_detail
