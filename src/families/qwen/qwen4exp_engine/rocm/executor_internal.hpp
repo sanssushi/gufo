@@ -147,7 +147,20 @@ inline bool UnpaddedQ8(std::uint32_t k) {
          qwen4exp_mmq_q8_1_bytes(1, static_cast<int>(k)) == k / 32 * 36;
 }
 
-return qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+  return qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+  return type != GgmlType::kF32 && type != GgmlType::kBF16 &&
+         type != GgmlType::kF16 &&
+         qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+  if (!Q8DenseType(type)) {
+  switch (type) {
+    case GgmlType::kQ6_K:
+      return rows <= 3;
+    case GgmlType::kQ2_0:
+      return rows <= 5;
+    case GgmlType::kIQ4_NL:
+      return rows <= 6;
+    default:
+      return true;
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 inline constexpr std::uint32_t kAttnSplits = 8;
 /// A BF16 projection with a 12.25-bit copy (DeviceTensor::c12) is read from

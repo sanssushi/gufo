@@ -799,6 +799,7 @@ bool Executor::TakeBuffers(hip::BufferSink& sink) {
   s.expert_counts = sink.Take<std::uint32_t>(c.num_experts);
   s.routed_bounds = sink.Take<std::int32_t>(c.num_experts + 1);
   s.routed_cursors = sink.Take<std::int32_t>(c.num_experts);
+  s.shexp_ids = sink.Take<std::int32_t>(kVecBatch);
   // Buffers with a row per pass token, whole at the narrow width.
   if (!CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
         return sink.Take<std::uint8_t>(bytes);
@@ -2361,10 +2362,24 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
                            const float* x, std::uint32_t n_tokens,
                            std::uint32_t k, Q8Input* q,
                            std::string* error_msg) const {
+  std::size_t q8_consumers = 0;
   for (const DeviceTensor* w : consumers) {
-    q->x = x;
-    q->data = nullptr;
-    q->n = n_tokens;
-    q->k = k;
-    return true;
-  }  // namespace gufo::models::qwen4exp::rocm
+  std::size_t q8_consumers = 0;
+  for (const DeviceTensor* w : consumers) {
+    if (Q8DenseType(w->type)) {
+      ++q8_consumers;
+    }
+  }
+  // One shared row set when at least two consumers read it; a single
+  // consumer quantizes in its own entry, so no pass is added or removed.
+  if (q8_consumers > 1) {
+    return Quantize(x, n_tokens, k, q, error_msg);
+  }
+  q->x = x;
+  q->data = nullptr;
+  q->n = n_tokens;
+  q->k = k;
+  return true;
+}
+
+}  // namespace gufo::models::qwen4exp::rocm
