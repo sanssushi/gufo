@@ -938,6 +938,15 @@ __launch_bounds__(64) static __global__
       const Q4MoeFragment w1(
           weights, (expert * rows + min(row0 + 1, rows - 1)) * blocks_per_row + kb,
           kqs);
+        const auto* x = input + t * input_stride + kb * (qk / QK8_1);
+        sum[t][0] += w0.Dot(x, kqs);
+        sum[t][1] += w1.Dot(x, kqs);
+    } else if constexpr (iq_fragment && !single_request) {
+      const IqMoeFragment<type> w0(
+          weights, (expert * rows + row0) * blocks_per_row + kb, kqs);
+      const IqMoeFragment<type> w1(
+          weights, (expert * rows + min(row0 + 1, rows - 1)) * blocks_per_row + kb,
+          kqs);
 #pragma unroll
       for (int t = 0; t < columns; ++t) {
         if (slots[t] == 0)
@@ -1917,8 +1926,7 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
             launch_moe<GGML_TYPE_Q2_0, 4>(weights, input, ids, output, k, rows,
                                           tokens, experts_used, input_stride,
                                           stream, dst_slots);
-            break;
-          }
+            break;          }
             launch_moe<GGML_TYPE_Q2_0>(weights, input, ids, output, k, rows, tokens,
                                           experts_used, input_stride, stream);
             break;
@@ -1949,8 +1957,7 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
             launch_moe<GGML_TYPE_IQ4_NL, 2, 256>(
                 weights, input, ids, output, k, rows, tokens, experts_used,
                 input_stride, stream);
-            break;
-          }
+            break;          }
             launch_moe<GGML_TYPE_IQ4_NL>(weights, input, ids, output, k, rows, tokens,
                                           experts_used, input_stride, stream);
             break;
