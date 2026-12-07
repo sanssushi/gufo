@@ -821,6 +821,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
   s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
   s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+  s.shexp_ids = Alloc<std::int32_t>(a, kVecBatch, error_msg);
   // Buffers with a row per pass token, whole at the narrow width.
   if (!e->CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
         return Alloc<std::uint8_t>(a, bytes, error_msg);
@@ -2038,7 +2039,14 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
                            const float* x, std::uint32_t n_tokens,
                            std::uint32_t k, Q8Input* q,
                            std::string* error_msg) const {
+  std::size_t q8_consumers = 0;
   for (const DeviceTensor* w : consumers) {
+    if (Q8DenseType(w->type)) {
+      ++q8_consumers;
+  // One shared row set when at least two consumers read it; a single
+  // consumer quantizes in its own entry, so no pass is added or removed.
+  if (q8_consumers > 1) {
+    return Quantize(x, n_tokens, k, q, error_msg);
   q->x = x;
   q->data = nullptr;
   q->n = n_tokens;

@@ -142,6 +142,19 @@ inline bool UnpaddedQ8(std::uint32_t k) {
 }
 
   return qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+  return type != GgmlType::kF32 && type != GgmlType::kBF16 &&
+         type != GgmlType::kF16 &&
+         qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+  if (!Q8DenseType(type)) {
+  switch (type) {
+    case GgmlType::kQ6_K:
+      return rows <= 3;
+    case GgmlType::kQ2_0:
+      return rows <= 5;
+    case GgmlType::kIQ4_NL:
+      return rows <= 6;
+    default:
+      return true;
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 inline constexpr std::uint32_t kAttnSplits = 8;
 /// The dense F16 WMMA routes' weight rows: Q8_0 codes, or a BF16 projection
