@@ -2237,6 +2237,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                                   out, n_tokens, start_pos, stream, last_only);
   }
   return true;
+  };
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

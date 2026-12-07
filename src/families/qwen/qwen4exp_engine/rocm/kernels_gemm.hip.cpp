@@ -2008,7 +2008,6 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           swiglu_gate, out, out_half, m, k);
       return true;
     case WeightType::kIQ3_XXS:
-<<<<<<< HEAD
       hipLaunchKernelGGL(
           (RoutedF16GEMMKernel<WeightType::kIQ3_XXS, kBM, BN, kBK>), grid,
           dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in, rows_out,
@@ -2032,11 +2031,6 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in, rows_out,
           swiglu_gate, out, out_half, m, k);
       return true;
-=======
-    case WeightType::kIQ3_S:
-    case WeightType::kIQ4_NL:
-    case WeightType::kIQ4_XS:
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
     default:
       return false;
   }
@@ -2197,13 +2191,9 @@ bool LaunchRoutedLegacyGatedF16(
           (RoutedLegacyF16GEMMKernel<WeightType::kIQ3_XXS, 128, BN, 2, true>),
           grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
           rows_out, nullptr, nullptr, out, m, k, up);
-<<<<<<< HEAD
       return true;
     case WeightType::kIQ3_S:
       hipLaunchKernelGGL(
-=======
-    case WeightType::kIQ3_S:
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
           (RoutedLegacyF16GEMMKernel<WeightType::kIQ3_S, 128, BN, 2, true>),
           grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
           rows_out, nullptr, nullptr, out, m, k, up);
@@ -2213,13 +2203,9 @@ bool LaunchRoutedLegacyGatedF16(
           (RoutedLegacyF16GEMMKernel<WeightType::kIQ4_NL, 128, BN, 2, true>),
           grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
           rows_out, nullptr, nullptr, out, m, k, up);
-<<<<<<< HEAD
       return true;
     case WeightType::kIQ4_XS:
       hipLaunchKernelGGL(
-=======
-    case WeightType::kIQ4_XS:
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
           (RoutedLegacyF16GEMMKernel<WeightType::kIQ4_XS, 128, BN, 2, true>),
           grid, dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
           rows_out, nullptr, nullptr, out, m, k, up);

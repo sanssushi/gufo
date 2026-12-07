@@ -26,10 +26,7 @@ constexpr unsigned kThreads = 256;
 
 constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 constexpr unsigned kWideGemmRows = 2;
-<<<<<<< HEAD
 constexpr unsigned kWideGemmTokens = 8;
-=======
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
 constexpr unsigned kSmallGemmRows = 4;
 
 // The projection shapes of the known geometries (config.hpp), for the tuned
@@ -227,10 +224,7 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
     case WeightType::kIQ4_XS:
       return gufo::hip::QuantBlockElement(gufo::core::GgmlType::kIQ4_XS, row,
                                           i);
-<<<<<<< HEAD
     default:
-=======
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
       __builtin_trap();
   }
 }
@@ -249,10 +243,7 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
       return gufo::hip::QuantRowBytes(gufo::core::GgmlType::kIQ3_S, k);
     case WeightType::kIQ4_XS:
       return gufo::hip::QuantRowBytes(gufo::core::GgmlType::kIQ4_XS, k);
-<<<<<<< HEAD
     default:
-=======
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
       __builtin_trap();
   }
 }
@@ -1469,7 +1460,6 @@ __launch_bounds__(256) __global__
         }
       }
       __builtin_amdgcn_wave_barrier();
-<<<<<<< HEAD
     }
   }
 }
@@ -1639,22 +1629,6 @@ __global__ void SmallGemmWideGroupedKernel(const void* w, const float* x,
 }
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-=======
-template<WeightType type, unsigned tokens>
-__global__ void SmallGemmWideKernel(const void* w, const float* x, float* out,
-                                    std::uint32_t m, std::uint32_t k) {
-  float acc[kWideGemmRows][tokens] = {};
-    float xv[tokens][8];
-      for (unsigned j = 0; j < tokens; ++j) {
-        __builtin_memcpy(xv[j], x + static_cast<std::size_t>(j) * k + i0,
-      for (unsigned j = 0; j < tokens; ++j) {
-          xv[j][r] =
-              i0 + r < k ? x[static_cast<std::size_t>(j) * k + i0 + r] : 0.0f;
-      for (unsigned j = 0; j < tokens; ++j) {
-    for (unsigned j = 0; j < tokens; ++j) {
-    for (unsigned j = 0; j < tokens; ++j) {
-      out[static_cast<std::size_t>(j) * m + row0 + lane] = acc[lane][j];
->>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 
 // qwen4exp kernels: the GSQ-RCO MoE combine and BF16 weight narrowing.
