@@ -1051,12 +1051,9 @@ __global__ void SigmoidMulQ8Kernel(float* x, const float* g, std::size_t count,
   QuantizeQ8_1Lane(v, x_q8, i);
 }
 
-template<typename T>
-__global__ void NarrowKernel(const float* x, T* out, std::size_t count) {
   const std::size_t i =
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   if (i < count) {
-    out[i] = T(x[i]);
   }
 }
 

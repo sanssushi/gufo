@@ -718,6 +718,9 @@ __device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
   hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
+template<typename T, typename S = float>
+__global__ void NarrowKernel(const S* x, T* out, std::size_t count) {
+    out[i] = T(static_cast<float>(x[i]));
 }  // namespace
 }  // namespace gufo::models::qwen4exp::rocm
 
