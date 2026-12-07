@@ -2,6 +2,7 @@
 // qwen4exp kernels: the GSQ-RCO MoE combine and BF16 weight narrowing.
 namespace gufo::models::qwen4exp::rocm {
 std::size_t RoutedF16BlockElems(WeightType type) {
+  switch (type) {
     case WeightType::kQ4_K:
     case WeightType::kQ5_K:
     case WeightType::kIQ2_XXS:
@@ -16,6 +17,7 @@ std::size_t RoutedF16BlockElems(WeightType type) {
     case WeightType::kQ2_0:
     case WeightType::kIQ4_NL:
       return 64;
+    default:
       return 0;
 bool RoutedF16Type(core::GgmlType type, std::size_t k) {
   const std::size_t block_elems =

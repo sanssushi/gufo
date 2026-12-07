@@ -1948,7 +1948,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         if (gate != nullptr) {
           value *= SigmoidF(gate[offset]);
         }
-        out[offset] = value;
+          const std::size_t half_offset =
+              (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
+              (dim_tile * 16) + sub;
+          out[offset] = value;
       }
     }
   }
@@ -2181,6 +2184,7 @@ static void LaunchWmmaCausalAttention(
     float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
     hipStream_t stream, bool last_only) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
+      return false;
   if (mask != nullptr) {
     constexpr std::uint32_t kPackedQueries = 4;
     const std::uint32_t first_group =
@@ -2213,7 +2217,6 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only) {
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
     return false;
@@ -2229,7 +2232,6 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         live_words > mask_words)
       return false;
   }
-  if (heads == 24) {
     LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
                                   out, n_tokens, start_pos, stream, last_only);
   } else {
@@ -2237,6 +2239,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                                   out, n_tokens, start_pos, stream, last_only);
   }
   return true;
+  if (out_half != nullptr &&
   };
 }
 

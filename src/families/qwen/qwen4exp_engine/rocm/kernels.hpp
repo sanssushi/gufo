@@ -322,8 +322,14 @@ bool KQuantWmmaType(core::GgmlType type);
 /// Dense GEMM over K-quant/IQ weights whose tiles are dequantized to F16 at
 /// the LDS commit (DecodeQuantSub16 codes with one (scale, -offset) pair per
 /// 16-element sub-block) against F16 activation rows [batch][k]. out is
+/// [batch][m]. A nonzero `input_stride` is the activation row pitch in
+/// halves; only the padded [2560,6144] output shape at 1,024 or more tokens
+/// accepts one. Returns false, launching nothing, for other types, a k that
+/// is not a whole weight block or an unsupported pitch.
 bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
                        float* out, std::size_t batch, std::size_t m,
+                       std::size_t k, hipStream_t stream,
+                       std::size_t input_stride = 0);
 /// Q8_0 HC down projection [rank, hc_dim] ([320,10240] Flash-Next,
 /// [256,8192] Qwen4-35B-A3B), SiLU(x / 4), then F16 output. Matches the
 /// separate operators' rounding. Supports at least 96 tokens.
@@ -331,13 +337,7 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, std::uint32_t rank,
                    std::uint32_t hc_dim, hipStream_t stream);
 
-/// Weight rows of the dense F16 WMMA routes (AttentionF16Gemm, DenseF16Gemm,
-/// DenseF16SsmGemm): Q8_0 codes decoded to F16
-/// in LDS, or F16 rows staged as they are (a BF16 projection uploaded as
-/// F16). The overloads without it take Q8_0.
-enum class DenseWeights { kQ8_0, kF16 };
-
-/// Stacked Q8_0 QKV projection [(2 heads + 4) x 256, hidden], head
+/// Stacked Q8_0, K-quant/IQ QKV projection [(2 heads + 4) x 256, hidden], head
 /// normalization and RoPE: [13312,2560] Flash-Next, [9216,2048] Qwen4.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
 /// Fixed geometry: 24 or 16 query heads, two KV heads, 256 dimensions, 64
@@ -364,8 +364,31 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const YarnRope& yarn = {});
 
 /// Exact Q8_0 HC up projection and F16-input mixer (hidden a multiple of
-/// 64, rank of 32). Returns false below 96 tokens or for other shapes. low_rank
-/// must not overlap mixed_half; side outputs are optional.
+                      const YarnRope& yarn = {},
+                      core::GgmlType type = core::GgmlType::kQ8_0);
+/// Mixed-type attention Q/K/V projections [12288,2560], [512,2560],
+/// [512,2560], each with its own quantization type: Q holds the interleaved
+/// query/gate rows, K and V carry the two KV heads under global projection
+/// heads 48-51. Fuses each projection with its head normalization, RoPE and
+/// KV store, preserving the separate path's rounding. Fixed geometry as
+/// AttentionF16Gemm. Returns false, launching nothing, for other shapes or
+/// types.
+bool AttentionMixedF16Gemm(const void* q_weights, const void* k_weights,
+                           const void* v_weights, const __half* input,
+                           const float* q_gamma, const float* k_gamma,
+                           float* query, float* gate, __half* keys,
+                           __half* values, std::uint32_t n_tokens,
+                           const std::uint32_t* position, float theta,
+                           float eps, hipStream_t stream,
+                           const qwen::vision::DeviceRope* rope,
+                           const YarnRope& yarn, core::GgmlType q_type,
+                           core::GgmlType k_type, core::GgmlType v_type);
+/// Exact Q8_0 or BF16 HC up projection and F16-input mixer. Flash-Next uses
+/// the 2560-hidden, rank-320 geometry; Qwen4's Q8_0 shapes take the generic
+/// hidden/rank path. `up_type` is kQ8_0 or kBF16 (the GSQ mixes, staged as
+/// F16 weights); `inject_type` follows HcMixEpilogueVec4F16. Returns false
+/// below 96 tokens or for other shapes. low_rank must not overlap mixed_half;
+/// side outputs are optional.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const void* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
@@ -796,6 +819,10 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
 /// Returns false when the visible extent exceeds
 /// WmmaCausalAttentionContextLimit or the mask stride; the caller falls back
 /// to Attention.
+/// With `out_half` set, live rows are narrowed to F16 at the row pitch
+/// `out_stride` (at least 6,144 halves, a multiple of 8) instead of writing
+/// `out`; the bytes equal the F32 result narrowed by NarrowActivations. The
+/// half form is rejected with `last_only`.
 /// With a mask, each tile packs four consecutive queries from the first row
 /// and gathers the union of their selections, so a row's rounding depends on
 /// which queries share its tile. A prompt split therefore matches one pass
@@ -810,7 +837,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false);
+                         bool last_only = false, __half* out_half = nullptr,
+                         std::uint32_t out_stride = 0);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
