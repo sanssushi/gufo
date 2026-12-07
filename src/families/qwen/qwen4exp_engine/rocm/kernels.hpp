@@ -481,6 +481,8 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
 /// F16 as they are staged, so the convolution sees the same accumulated
 /// values as the separate projection. m is the stacked [QKV; gate] width
 /// (16384) or the standalone QKV width (10240, channels); other types
+/// launch nothing. A non-null `z_stream` receives the stacked Z rows' tiles
+/// after the QKV tiles (ordered through `z_start`), as DenseF16SsmGemm.
 bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
                           const float* conv_w, const float* history,
                           float* qkvz, float* convolved, std::uint32_t n_tokens,
