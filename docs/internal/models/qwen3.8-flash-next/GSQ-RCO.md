@@ -79,8 +79,9 @@ Prefill runs the DeltaNet recurrence in row-split blocks, with the gated
 output norm fused into the epilogue. The stacked SSM projection puts its Z
 rows on a second stream after the QKV tiles, and at wide prefill the shared
 expert runs on a second stream beside the routed experts; the epilogue waits
-for the Z rows before it reads them. Q8_0 shared experts also overlap routed
-experts in decode when startup calibration selects that layout.
+for the Z rows before it reads them. Shared experts with quantized weights
+also overlap routed experts in decode when startup calibration selects that
+layout.
 
 The same calibration enables read-only weight prefetch into MALL for
 decode passes of up to eight rows. A separate stream reads up to 12 MiB of
@@ -1058,16 +1059,16 @@ than the control.
 | AR | pp2048, d0 | -9.85% | -7.05% | -10.11% |
 | AR | pp2048, d32768 | -6.02% | -6.82% | -4.83% |
 | AR | tg128, d0 | +13.43% | -4.43% | +23.44% |
-| AR | tg128, d32768 | +4.47% | -2.58% | +12.13% |
+| AR | tg128, d32768 | +9.50% | +2.03% | +12.13% |
 | MTP | pp2048, d0 | -3.92% | -4.04% | -0.54% |
 | MTP | pp2048, d32768 | -7.04% | -0.06% | -5.25% |
 | MTP | tg128, d0 | -7.07% | -21.31% | +22.06% |
-| MTP | tg128, d32768 | -3.30% | -7.14% | -5.07% |
+| MTP | tg128, d32768 | -0.68% | -3.42% | -5.07% |
 
 At depth 32768, IQ3_XXS meets the 5% throughput-loss target for AR decode
-(+4.47%) and MTP decode (-3.30%); AR prefill is 6.02% below Q4 and MTP
-prefill 7.04% below. IQ3_S meets it for AR decode (-2.58%) and MTP prefill
-(-0.06%); AR prefill is 6.82% below Q4 and MTP decode 7.14% below. The deep
+(+9.50%) and MTP decode (-0.68%); AR prefill is 6.02% below Q4 and MTP
+prefill 7.04% below. IQ3_S meets it for AR decode (+2.03%) and MTP prefill
+(-0.06%); AR prefill is 6.82% below Q4 and MTP decode 3.42% below. The deep
 MTP cells time the multi-row verification forward because the copied
 prompt-lookup proposals bypass the draft head. The AR prefill ratios vary
 with Q4 control throughput, so the table does not establish a repeatable
@@ -1077,8 +1078,8 @@ threshold.
 
 Focused depth-32768 pairs measure the same ordering:
 IQ3_XXS and IQ3_S AR prefill 5.5% and 5.9% below Q4, MTP prefill 5.1%
-and 5.4% below, IQ3_S MTP decode 5.5% below, and IQ3_XXS MTP decode
-within 0.3%. The prefill gap is format decode and bandwidth; the IQ3_S MTP
+and 5.4% below, IQ3_XXS MTP decode within 0.7%, and IQ3_S MTP decode 3.4%
+below. The prefill gap is format decode and bandwidth; the IQ3_S MTP
 decode gap is the eager wide-verification launch path described under
 Decode.
 
@@ -1127,6 +1128,10 @@ Decode.
   decode gap tracks the routed down projection: IQ4_NL reads each expert's
   K=640 weights once per two-token wave and measures about twice the
   IQ3_XXS Q2_0 down, which uses four-token waves.
+- The shared expert of any quantized format runs on the side stream at 1-8
+  rows when calibration selects the overlap. In the 8-row verification
+  cycles it hides about 5 ms of projection work per cycle, and single-token
+  decode gains 2% (IQ3_S) to 9.5% (IQ3_XXS) at depth 32768.
 
 ### Prefill
 

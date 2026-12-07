@@ -144,14 +144,26 @@ inline bool UnpaddedQ8(std::uint32_t k) {
 /// Whether the fused gate/up SwiGLU vector path covers this routed format.
 inline bool GatedMoeType(GgmlType type) {
   return qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+}
+
 /// Whether a quantized kernel can run on the side stream.
 inline bool SideStreamQuantized(const DeviceTensor& t) {
+  return t.format_state == nullptr && t.type != GgmlType::kF32 &&
+         t.type != GgmlType::kF16 && t.type != GgmlType::kBF16;
+}
+
 inline bool SharedExpertOnSideStream(const DeviceLayer& l) {
+  return SideStreamQuantized(l.shexp_gate) && SideStreamQuantized(l.shexp_up) &&
+         SideStreamQuantized(l.shexp_down);
+}
+
 /// Whether a dense projection reads the decode Q8_1 activation rows.
 inline bool Q8DenseType(GgmlType type) {
   return type != GgmlType::kF32 && type != GgmlType::kBF16 &&
          type != GgmlType::kF16 &&
          qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
+}
+
 /// Whether the shared-expert gate/up pair takes the fused gated decode launch.
 inline bool GatedPairDecodeType(GgmlType type, std::uint32_t rows) {
   if (!Q8DenseType(type)) {
@@ -167,21 +179,32 @@ inline bool GatedPairDecodeType(GgmlType type, std::uint32_t rows) {
     default:
       return true;
   }
+}
+
 /// Extra halves after each wide Q6_K attention-output row.
 inline constexpr std::uint32_t kAttentionOutPad = 32;
+
 /// The encoding of a mixer's inject weights; F32 also covers absent.
 inline WeightType InjectType(const DeviceMixer& m) {
   return m.inject.type == GgmlType::kBF16 ? WeightType::kBF16
                                           : WeightType::kF32;
+}
+
 inline bool MixerNormUsesQ8(const DeviceMixer& m) {
   return m.down.type == GgmlType::kQ8_0;
+}
+
 inline bool MixerNormUsesQ8_1(const DeviceMixer& m) {
   return Q8DenseType(m.down.type);
+}
+
 inline bool MixerNormPadded(const DeviceMixer& m, std::uint32_t rows,
                             const Config& c) {
   return rows >= 1024 && c.hc_count == 4 && c.hc_low_rank == 320 &&
          c.HcDim() == 10240 && m.down.type == GgmlType::kBF16 &&
          m.down.rows == 320 && m.down.cols == 10240;
+}
+
 inline bool AttentionUsesMixedQ8(const DeviceLayer& l) {
   return l.ssm_in.type == GgmlType::kQ8_0 ||
          l.ssm_qkv.type == GgmlType::kQ8_0 ||
@@ -189,14 +212,22 @@ inline bool AttentionUsesMixedQ8(const DeviceLayer& l) {
          l.attn_qkv.type == GgmlType::kQ8_0 ||
          l.attn_q.type == GgmlType::kQ8_0 || l.attn_k.type == GgmlType::kQ8_0 ||
          l.attn_v.type == GgmlType::kQ8_0;
+}
+
 inline bool MoeUsesMixedQ8(const DeviceLayer& l) {
   return l.router.type == GgmlType::kQ8_0 ||
          l.shexp_gate.type == GgmlType::kQ8_0 ||
          l.shexp_up.type == GgmlType::kQ8_0;
+}
+
 inline bool QuantF16Rows(GgmlType type) {
   return KQuantWmmaType(type);
+}
+
 inline bool HalfRows(GgmlType type) {
   return type == GgmlType::kF16 || type == GgmlType::kBF16;
+}
+
 inline bool AttentionUsesMixedHalf(const DeviceLayer& l) {
   if (l.linear) {
     if (!HalfRows(l.ssm_alpha_beta.type)) {
@@ -217,9 +248,13 @@ inline bool AttentionUsesMixedHalf(const DeviceLayer& l) {
   }
   return (l.indexer_k.empty() || HalfRows(l.indexer_k.type)) &&
          (l.indexer_q.empty() || HalfRows(l.indexer_q.type));
+}
+
 inline bool MoeUsesMixedHalf(const DeviceLayer& l) {
   return HalfRows(l.router.type) && QuantF16Rows(l.shexp_gate.type) &&
          QuantF16Rows(l.shexp_up.type);
+}
+
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 inline constexpr std::uint32_t kAttnSplits = 8;
 /// The dense F16 WMMA routes' weight rows: Q8_0 codes, or a BF16 projection

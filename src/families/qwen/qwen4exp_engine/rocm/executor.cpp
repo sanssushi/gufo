@@ -1228,12 +1228,8 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
-  // Only Q8_0 shared experts overlap (see Moe).
-  if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
-        return l.shexp_gate.type == GgmlType::kQ8_0 &&
-               l.shexp_up.type == GgmlType::kQ8_0 &&
-               l.shexp_down.type == GgmlType::kQ8_0;
   // Only a quantized shared-expert set can overlap decode (see Moe).
+  if (std::none_of(layers.begin(), layers.end(), SharedExpertOnSideStream))
     return true;
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
@@ -2075,8 +2071,12 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
   q->n = n_tokens;
   q->k = k;
   return true;
+}
+
 bool Executor::IsCopiedQ4DraftHead(const DeviceTensor& w) const {
   return w.type == GgmlType::kQ4_K && w.data != nullptr &&
          w.data == model_->draft_output().data &&
          w.data != model_->draft_source().data;
+}
+
 }  // namespace gufo::models::qwen4exp::rocm
