@@ -105,6 +105,7 @@ void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
 enum class WeightType : std::uint32_t {
   kF32 = 0,
   kF16 = 1,
+  kQ5_0 = 6,
   kQ5_1 = 7,
   kQ8_0 = 8,
   kQ4_K = 12,
@@ -212,9 +213,9 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
 /// the stream weights land in defer_w, and true is returned. The update is
 /// then owed by HcCombineMoeF16 (prior_out, prior_w) or HcApplyDeferred.
 /// A deferring combine given `inject_w` also writes the next mixer's
-/// inject partials to `inject_out` (see HcCombineMoeF16); `inject_w` holds
-/// F32 or BF16 weights, selected by `inject_type`, and `norm_stride` is the
-/// row stride of `xn` in halves (zero means streams * hidden). A non-null
+/// inject partials to `inject_out` (see HcCombineMoeF16). `inject_w` holds
+/// F32 or BF16 weights, selected by `inject_type`; `norm_stride` is the row
+/// stride of `xn` in halves (zero means streams * hidden). A non-null
 /// `res16` (with defer_w) reads the residual from its BF16 rows instead.
 ///
 /// The combines above take an optional `steer`: the steering term of the
@@ -246,12 +247,15 @@ void HcApplyDeferred(float* res, const float* block_out, const float* w,
 /// F16 rows), `weights`, the gated shared expert; it is formed in
 /// registers and never written. Returns false (launching nothing) for a
 /// geometry the fused kernel does not cover (four 2,560-wide streams).
-/// A null gamma updates only the residual; a null xn_q8 leaves its rows out.
+/// A null gamma updates only the residual; otherwise the F16 norm is
+/// written and a non-null xn_q8 also receives its tiled Q8 copy.
 /// A non-null `prior_out` first applies a deferred HcCombineF16 update
 /// (its block output and `prior_w` stream weights). A non-null `inject_w`
 /// (with gamma and `prior_out`) also writes the next mixer's inject partials
 /// to `inject_out`, as HcMixF16Gemm would from the F16 norm; they may
-/// replace this combine's own `inject` logits. A non-null `res16` takes the
+/// replace this combine's own `inject` logits. `inject_w` holds F32 or BF16
+/// weights, selected by `inject_type`; `norm_stride` is the row stride of
+/// `xn` in halves (zero means streams * hidden). A non-null `res16` takes the
 /// updated residual as BF16 (wide prefill); it is read from res16 when
 /// `res16_in`, else from res. The expert rows are `expert_stride` halves
 /// apart (0: hidden).
@@ -328,6 +332,7 @@ void ExpandQ8_0(const void* q8, float* out, std::size_t count,
 /// reduction does not depend on the batch shape.
 void NarrowBf16Weights(const void* x, void* out, std::size_t count,
                        hipStream_t stream);
+
 /// W8A8 route for wide batches over Q8_0 weights: activations quantized per
 /// 32-wide block into the tiled fragment layout (`Q8TiledBytes(batch, k)`
 /// bytes, padded to the GEMM's 128-token macro tile), then an int8 WMMA
@@ -357,8 +362,15 @@ bool KQuantWmmaType(core::GgmlType type);
 /// Dense GEMM over K-quant/IQ weights whose tiles are dequantized to F16 at
 /// the LDS commit (DecodeQuantSub16 codes with one (scale, -offset) pair per
 /// 16-element sub-block) against F16 activation rows [batch][k]. out is
+/// [batch][m]. A nonzero `input_stride` is the activation row pitch in
+/// halves; only the padded [2560,6144] output shape at 1,024 or more tokens
+/// accepts one. Returns false, launching nothing, for other types, a k that
+/// is not a whole weight block or an unsupported pitch.
 bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
                        float* out, std::size_t batch, std::size_t m,
+                       std::size_t k, hipStream_t stream,
+                       std::size_t input_stride = 0);
+
 /// Q8_0 HC down projection [rank, hc_dim] ([320,10240] Flash-Next,
 /// [256,8192] Qwen4-35B-A3B), SiLU(x / 4), then F16 output. Matches the
 /// separate operators' rounding. Supports at least 96 tokens.
@@ -375,9 +387,10 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
 /// them), giving the same F16 values and results as kF16.
 enum class DenseWeights { kQ8_0, kF16, kC12 };
 
-/// Stacked Q8_0 QKV projection [(2 heads + 2 kv_heads) x 256, hidden], head
-/// normalization and RoPE: [13312,2560] Flash-Next, [9216,2048] Qwen4, or a
-/// Flash-Next TP2 rank's 12 query heads and one KV head [6656,2560].
+/// Stacked Q8_0, K-quant/IQ QKV projection [(2 heads + 2 kv_heads) x 256,
+/// hidden], head normalization and RoPE: [13312,2560] Flash-Next,
+/// [9216,2048] Qwen4, or a Flash-Next TP2 rank's 12 query heads and one KV
+/// head [6656,2560].
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
 /// Fixed geometry: 256 dimensions, 64 rotary.
 /// Requires at least 1024 tokens; cache capacity must include position +
@@ -430,11 +443,14 @@ bool HcMixF16Gemm(DenseWeights weights_format, const void* up,
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F16 or BF16 (staged as F16) weight rows,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
+/// `input_stride` is the row stride of `x` in half elements; zero means k.
+/// A padded BF16 stride is supported by the wide [320,10240] down projection
+/// (batch >= 1024).
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
                         hipStream_t stream, std::size_t input_stride = 0);
 /// input_stride is in half elements; zero means k. Padded rows are supported
-/// by the wide output projections (DenseF16PaddedStride).
+/// by the wide SSM output projection (batch >= 1024, m=2560, k=6144).
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
                   std::size_t input_stride = 0);
@@ -637,6 +653,112 @@ bool SmallGemmC12Pair(const C12Weights& a, const C12Weights& b, const float* x,
                       float* out_a, float* out_b, std::uint32_t n_tokens,
                       std::uint32_t m_a, std::uint32_t m_b, std::uint32_t k,
                       hipStream_t stream);
+/// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
+/// F32 K16 chain per output, in K order for every token: a row's result does
+/// not depend on its position in the batch (BlasLt::Gemm). out is [batch][m].
+bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
+                   std::size_t m, std::size_t k, hipStream_t stream);
+
+/// Most checkpoints one prefill pass captures in place.
+inline constexpr std::uint32_t kMaxPassCheckpoints = 4;
+
+/// Prefixes of a prefill pass, in rows from its start and ascending, whose
+/// state an in-pass checkpoint captures while the pass continues.
+struct PassCheckpoints {
+  std::uint32_t tokens[kMaxPassCheckpoints] = {};
+  std::uint32_t count = 0;
+};
+
+/// SSM Q8_0 projection fused with its four-tap convolution. Supports
+/// [m=16384,k=2560,channels=10240] (Flash-Next) and [12288,2048,8192]
+/// (Qwen4-35B-A3B), and at least 1024 tokens. qkvz retains
+/// every Z row plus the QKV rows required for tile boundaries and rolling
+/// history; other QKV rows are not written. convolved is [tokens][channels].
+/// history is read only; pass convolved=true to GatedDeltaNet to consume
+/// this result and update history. Speculative snapshots need all raw QKV
+/// rows and must use DenseF16Gemm instead. Unsupported shapes launch nothing.
+/// A non-null `z_stream` receives the Z rows' tiles (the same products)
+/// after the QKV tiles (ordered through `z_start`), so they run beside the
+/// convolution boundary and the work that follows it until a reader of the
+/// Z rows waits for them.
+bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
+                     const float* history, float* qkvz, float* convolved,
+                     std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                     std::uint32_t channels, std::uint32_t kernel,
+                     hipStream_t stream, PassCheckpoints checkpoints = {},
+                     hipStream_t z_stream = nullptr,
+                     hipEvent_t z_start = nullptr);
+bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
+                     const __half* x, const float* conv_w, const float* history,
+                     float* qkvz, float* convolved, std::uint32_t n_tokens,
+                     std::uint32_t m, std::uint32_t k, std::uint32_t channels,
+                     std::uint32_t kernel, hipStream_t stream,
+                     PassCheckpoints checkpoints = {},
+                     hipStream_t z_stream = nullptr,
+                     hipEvent_t z_start = nullptr);
+/// The GSQ-RCO K-quant/IQ ssm_in stacks (Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS,
+/// IQ3_S — the dense F16-tile set) take the same fused projection and
+/// boundary pass: their weight tiles decode through DecodeQuantSub16 into
+/// F16 as they are staged, so the convolution sees the same accumulated
+/// values as the separate projection. m is the stacked [QKV; gate] width
+/// (16384) or the standalone QKV width (10240, channels); other types
+/// launch nothing. A non-null `z_stream` receives the stacked Z rows' tiles
+/// after the QKV tiles (ordered through `z_start`), as DenseF16SsmGemm.
+bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
+                          const float* conv_w, const float* history,
+                          float* qkvz, float* convolved, std::uint32_t n_tokens,
+                          std::uint32_t m, std::uint32_t k,
+                          std::uint32_t channels, std::uint32_t kernel,
+                          hipStream_t stream, PassCheckpoints checkpoints = {},
+                          hipStream_t z_stream = nullptr,
+                          hipEvent_t z_start = nullptr);
+
+/// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
+/// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
+/// experts) entries, -1 for padding) with every bucket padded to 16 rows
+/// (`pad_bounds`, experts + 1 entries) from the per-expert `counts`.
+std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts);
+void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, hipStream_t stream);
+
+/// Routed expert GEMM on the F16 WMMA cores over F16 activation rows
+/// `x` ([rows][k]): the weights are dequantized to F16 after the LDS read
+/// and the whole K extent accumulates in F32. `tiles` (n_tiles entries)
+/// packs each launched (expert, 48-row token tile) as expert | tile << 16,
+/// so empty tiles cost nothing. Exactly one of `out` (F32) and `out_half`
+/// (F16) receives the result; a non-null `swiglu_gate` (the gate
+/// projection's F32 output over the same rows) turns it into
+/// silu(gate) * result.
+/// `tile_rows` is the token rows per tile the map was built with: 16 or 48,
+/// or 128 for the prefill down projection (Q5_0/Q5_1/Q8_0/Q2_0/IQ4_NL,
+/// F16 output and no `swiglu_gate`), and 64 for the GSQ low-bit formats.
+/// Every tile height gives each row the same bits. `RoutedF16Type` defines the
+/// accepted formats and their K block rules.
+bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
+                   const std::int32_t* tiles, std::uint32_t n_tiles,
+                   std::uint32_t tile_rows, const std::int32_t* pad_bounds,
+                   const std::int32_t* rows_in, const std::int32_t* rows_out,
+                   const float* swiglu_gate, float* out, __half* out_half,
+                   std::size_t m, std::size_t k, hipStream_t stream);
+
+/// True when the compacted routed F16 WMMA route runs `type` matrices whose
+/// rows hold `k` elements (whole quant blocks and a whole two-block K stage).
+/// This is the canonical format set of RoutedF16Gemm/RoutedGatedF16Gemm.
+bool RoutedF16Type(core::GgmlType type, std::size_t k);
+
+/// Paired gate/up GEMM with SwiGLU and F16 output. Uses the same routing
+/// layout as RoutedF16Gemm, with 128 token rows per tile. The two
+/// projections share one launch and never materialize the gate output;
+/// every row equals the separate gate and up launches bit for bit.
+bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
+                        const __half* x, const std::int32_t* tiles,
+                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
+                        const std::int32_t* rows_in,
+                        const std::int32_t* rows_out, __half* out,
+                        std::size_t m, std::size_t k, hipStream_t stream);
 
 /// SmallGemmC12 of up to C11MaxRows(k) token rows over a projection's
 /// entropy-coded copy: the same outputs at 11% fewer bytes read. `claims` is a
@@ -660,6 +782,7 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
+
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
@@ -687,6 +810,16 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
                    const float* x, float* out_a, float* out_b,
                    std::uint32_t n_tokens, std::uint32_t m_a, std::uint32_t m_b,
                    std::uint32_t k, hipStream_t stream);
+
+/// Batched form of the 16-bit few-row long-K waves (the BF16 [320, 10240]
+/// hyper-connection down projection): every eight-row group of `n_tokens`
+/// runs in one grid, and a ragged final group stores only its live rows.
+/// Each row keeps the eight-row wave's arithmetic. Returns false when the
+/// shape is outside the wide class (BF16 weights, m <= 512, k >= 8192) or
+/// `n_tokens` fits one group; the caller then keeps its own decomposition.
+bool SmallGemmWideBatch(const void* w, WeightType type, const float* x,
+                        float* out, std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, hipStream_t stream);
 
 /// PLE gate: for every stream s, sc = dot(key_n[t][s], query_n[t][s]) /
 /// sqrt(hidden); gated[t][s][i] = value[t][i] * sigmoid(sgn(sc) *
@@ -718,6 +851,7 @@ inline void PleConv(const float* in, const float* w, float* history,
           history_scratch, out, snapshots, n_tokens, channels, kernel, dilation,
           stream);
 }
+
 /// res[t][c] += gated[t][c] + conv[t][c] over hc_dim channels.
 void PleInject(float* res, const float* gated, const float* conv,
                std::size_t count, hipStream_t stream);
@@ -1140,6 +1274,10 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
 /// Returns false when the visible extent exceeds
 /// WmmaCausalAttentionContextLimit or the mask stride; the caller falls back
 /// to Attention.
+/// With `out_half` set, live rows are narrowed to F16 at the row pitch
+/// `out_stride` (at least 6,144 halves, a multiple of 8) instead of writing
+/// `out`; the bytes equal the F32 result narrowed by NarrowActivations. The
+/// half form is rejected with `last_only`.
 /// With a mask, each tile packs four consecutive queries from the first row
 /// and gathers the union of their selections, so a row's rounding depends on
 /// which queries share its tile. A prompt split therefore matches one pass
@@ -1154,7 +1292,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false);
+                         bool last_only = false, __half* out_half = nullptr,
+                         std::uint32_t out_stride = 0);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
