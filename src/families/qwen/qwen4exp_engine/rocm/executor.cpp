@@ -1412,10 +1412,13 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
-  // Only some shared experts overlap (SharedExpertOverlaps).
-  if (std::none_of(layers.begin(), layers.end(), [this](const DeviceLayer& l) {
-        return SharedExpertOverlaps(l, 1);
-      }))
+  // Only shared experts whose launches take stream_ (or a 12.25-bit copy)
+  // overlap decode (see Moe).
+  if (std::none_of(layers.begin(), layers.end(),
+                   [this](const DeviceLayer& l) {
+                     return SharedExpertOnSideStream(l) ||
+                            SharedExpertOverlaps(l, 1);
+                   }))
     return true;
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
@@ -2219,6 +2222,13 @@ const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
 void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
   mixed_q8_ready_ = {};
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
+  shexp_half_ready_ = false;
+  inject_fused_ = nullptr;
+  defer_residual_ = false;
+  res_deferred_ = false;
+  moe_pending_ = false;
   pending_combine_ = {};  // a cancelled pass may have left one
   // Scratch rows are reused: the draft embeddings share the mixed row's buffer,
   // so a wide pass would otherwise read the previous pass's activations.

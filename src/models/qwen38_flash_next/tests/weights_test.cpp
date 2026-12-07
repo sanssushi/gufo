@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -16,6 +17,9 @@
 #include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
+
+
+using gufo::core::GgmlType;
 
 /// Serializes a complete `qwen4exp` trunk GGUF image in memory. Payload
 /// bytes are never written: the image is stored in a sparse file sized for
@@ -79,6 +83,7 @@ public:
         elements *= dim;
       total =
     }
+    return total;
   }
 
   /// Header bytes up to the 32-aligned payload base.
@@ -107,6 +112,7 @@ public:
       pod(std::uint64_t{0});
     }
     out.resize((out.size() + 31) / 32 * 32);
+    return out;
   }
 
 private:

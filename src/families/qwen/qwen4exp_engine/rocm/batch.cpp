@@ -836,12 +836,41 @@ bool Executor::DenseC12(const DeviceTensor& w, const float* x, float* out,
   return true;
 }
 
+void Executor::RecordBatchCall(const char* operation, core::GgmlType type,
+                               std::uint32_t rows, std::uint32_t matrix_rows,
+                               std::uint32_t matrix_cols) const {
+  if (batch_call_hook_ != nullptr) {
+    batch_call_hook_(batch_call_context_,
+                     {operation, type, rows, matrix_rows, matrix_cols});
+  }
+}
+
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
-                          std::uint32_t rows, std::string* error) const {
+                          std::uint32_t rows, std::string* error,
+                          const char* role) const {
+  RecordBatchCall(role, w.type, rows, w.rows, w.cols);
   if (rows <= kDecodeRows || w.format_state != nullptr ||
       (&w == &model_->output() &&
        (!model_->output_q6k().empty() || !model_->output_bf16().empty())))
     return Dense(w, x, out, rows, error);
+  if (w.type == core::GgmlType::kBF16 && w.rows == 10240 && w.cols == 320 &&
+      rows >= 17 &&
+      static_cast<std::size_t>(rows) * w.cols <=
+          static_cast<std::size_t>(options_.max_batch) *
+              model_->max_half_cols()) {
+    // The HC up projection: from 17 rows one activation narrow and one exact
+    // GEMM keep the eight-row chunks' per-output K order and measure faster.
+    NarrowActivations(x, s_.x_half, false,
+                      static_cast<std::size_t>(rows) * w.cols, stream_);
+    half_src_ = x;
+    half_rows_ = rows;
+    half_cols_ = w.cols;
+    half_bf16_ = false;
+    if (!UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half), out,
+                            rows, w.rows, w.cols, stream_, WeightType::kBF16))
+      return Fail(error, "batched BF16 projection failed");
+    return true;
+  }
   if (w.type != core::GgmlType::kQ8_0) {
     // A BF16 projection's 12.25-bit copy in groups of decode rows: the
     // decode GEMV's bytes and order for every row, a quarter fewer bytes
@@ -852,12 +881,45 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
       if (w.data == nullptr)
         return Fail(error, "C12 projection refused its input");
     }
-    // The whole-pass route where it takes the shape: each row as its own
-    // 1-8 row call computes it, and the small projections in fuller blocks.
-    if (!SmallGemmWholeRows(w.data, EmbeddingType(w.type), x, out, rows, w.rows,
-                            w.cols, stream_))
-      SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
-                stream_);
+    if (w.type == core::GgmlType::kF32 || w.type == core::GgmlType::kF16 ||
+        w.type == core::GgmlType::kBF16) {
+      if (w.type == core::GgmlType::kBF16 &&
+          SmallGemmWideBatch(w.data, WeightType::kBF16, x, out, rows, w.rows,
+                             w.cols, stream_)) {
+        // The BF16 hyper-connection down projection: one grid over the
+        // batch's eight-row groups, so they fill the device instead of
+        // serializing 40-block launches.
+        return true;
+      }
+      // The whole-pass route where it takes the shape: each row as its own
+      // 1-8 row call computes it, and the small projections in fuller blocks.
+      if (!SmallGemmWholeRows(w.data, EmbeddingType(w.type), x, out, rows,
+                              w.rows, w.cols, stream_))
+        SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
+                  stream_);
+      return true;
+    }
+    // The GSQ-RCO dense mixes keep their verification rows per-row exact:
+    // decode-width chunks use Dense's dispatch, the adapter formats keep
+    // their grouped wave launch over one activation quantization.
+    if (rows > kDecodeRows &&
+        qwen4exp_mmq_moe_gated_type(static_cast<int>(w.type)) != 0 &&
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(rows),
+                                static_cast<int>(w.cols)) <=
+            Q8TiledBytes(options_.max_batch, model_->max_q8_cols())) {
+      return QuantizeBatch(x, rows, w.cols, error) &&
+             (qwen4exp_mmq_dense_vec_preq(
+                  static_cast<int>(w.type), w.data, s_.x_q8t, out,
+                  static_cast<int>(w.rows), static_cast<int>(rows),
+                  static_cast<int>(w.cols), stream_) == 0 ||
+              Fail(error, "batched dense projection failed"));
+    }
+    for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+      if (!Dense(w, x + static_cast<std::size_t>(r) * w.cols,
+                 out + static_cast<std::size_t>(r) * w.rows,
+                 std::min(kDecodeRows, rows - r), error))
+        return false;
+    }
     return true;
   }
   // More rows than the scratch quantizes at once: project them in chunks
@@ -923,6 +985,8 @@ bool Executor::GatedDenseBatch(const DeviceLayer& l, const float* x, float* out,
                                std::uint32_t rows, std::string* error) const {
   const DeviceTensor& up = l.shexp_up;
   const DeviceTensor& gate = l.shexp_gate;
+  RecordBatchCall("shared-gate-up", gate.type, rows, gate.rows, gate.cols);
+  RecordBatchCall("shared-up", up.type, rows, up.rows, up.cols);
   const Scratch base = s_;
   // A gate or up update takes GatedDense's separate projections, as decode.
   const bool q8 = !HasSharedInputLora(l) && up.type == core::GgmlType::kQ8_0 &&
@@ -1091,16 +1155,28 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return Moe(l, x, out, rows, error);
   const auto& c = config();
   const Scratch base = s_;
-  // The target's 128 x top-8 fits both grouped projections. If a wider
-  // top-k exceeds the slot limit, keep the full router and shared expert
-  // but use the MoeExperts loop below for the private projections.
-  const bool vec_experts = rows <= kRouteRows &&
-                           rows * c.num_experts_used <= kRouterBatchSlots &&
-                           (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
-                            l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
-                           l.ffn_up_exps.type == l.ffn_gate_exps.type;
+  // Formats whose gated gate/up groups rows by expert take the vector route
+  // below. The router, its selection and the routed kernels' groupings share
+  // one launch (RouterBatch) when the target's 128 x top-8 fits both grouped
+  // projections. If a wider top-k exceeds the slot limit, keep the full
+  // router and shared expert but use the MoeExperts loop below for the
+  // private projections.
+  const bool vec_experts =
+      l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+      l.ffn_up_exps.rows == l.ffn_gate_exps.rows &&
+      l.ffn_up_exps.cols == l.ffn_gate_exps.cols &&
+      l.ffn_up_exps.experts == l.ffn_gate_exps.experts &&
+      qwen4exp_mmq_moe_gated_batch_type(
+          static_cast<int>(l.ffn_gate_exps.type)) != 0 &&
+      c.num_experts_used <= 32 && rows <= kDecodeRows * kBatchSessions;
+  const bool route_batch =
+      vec_experts &&
+      (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
+       l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
+      rows <= kRouteRows &&
+      rows * c.num_experts_used <= kRouterBatchSlots;
   const bool routed =
-      vec_experts && l.router.format_state == nullptr &&
+      route_batch && l.router.format_state == nullptr &&
       l.router.rows == c.num_experts + 1 &&
       (l.router.type == core::GgmlType::kF32 ||
        l.router.type == core::GgmlType::kF16 ||
@@ -1198,6 +1274,10 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                           q8t_rows_ == rows && q8t_cols_ == c.hidden_size;
     // Share expert weights across request boundaries while retaining the
     // scalar Q8 activation quantization and dot-product reduction.
+    RecordBatchCall("routed-gate-up", l.ffn_gate_exps.type, rows, c.expert_ff,
+                    c.hidden_size);
+    RecordBatchCall("routed-down", l.ffn_down_exps.type,
+                    rows * c.num_experts_used, c.hidden_size, c.expert_ff);
     const int gu_rc =
         routed ? qwen4exp_mmq_moe_gated_vec_routed(
                      static_cast<int>(l.ffn_gate_exps.type),
@@ -1269,6 +1349,11 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                        down.cols == gate.rows && !LoraAt(l, kLoraRoutedDown);
   bool ready_next = false;
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+    const auto chunk = std::min(kDecodeRows, rows - r);
+    RecordBatchCall("routed-gate-up", l.ffn_gate_exps.type, chunk, c.expert_ff,
+                    c.hidden_size);
+    RecordBatchCall("routed-down", l.ffn_down_exps.type,
+                    chunk * c.num_experts_used, c.hidden_size, c.expert_ff);
     UseScratch(RowScratch(base, r));
     bool ready = ready_next;
     ready_next = false;
@@ -1297,8 +1382,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     gated_ready_ = ready;
     down_ready_ = ready && q8_down;
     const bool ok = MoeExperts(l, x + std::size_t{r} * c.hidden_size,
-                               out + std::size_t{r} * c.hidden_size,
-                               std::min(kDecodeRows, rows - r), error);
+                               out + std::size_t{r} * c.hidden_size, chunk,
+                               error);
     gated_ready_ = false;
     down_ready_ = false;
     UseScratch(base);
@@ -1426,6 +1511,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           item.screen->rows.size() == item.tokens.size())
         screens.push_back({item.session, item.screen});
   const bool screen = screens.size() == items.size();
+  RecordBatchCall(wide ? "wide" : "batch", core::GgmlType::kF32, rows, rows, 0);
   if (!AnyActive(items))
     return true;
   for (const auto& item : items) {

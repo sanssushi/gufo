@@ -52,7 +52,8 @@ struct Arena {
 };
 struct Trace {
   std::vector<float> norm, fused, attention, hidden, head, ffn_input,
-      ffn_output;
+      ffn_output, ffn_gate, ffn_shared, moe_router, moe_ids, moe_weights,
+      moe_shared, moe_inject;
   q::MtpTrace spans;
   explicit Trace(const q::Config& c)
       : norm(c.HcDim()),
@@ -62,7 +63,16 @@ struct Trace {
         head(c.hidden_size),
         ffn_input(c.hidden_size),
         ffn_output(c.hidden_size),
-        spans{norm, fused, attention, hidden, head, ffn_input, ffn_output} {}
+        ffn_gate(std::size_t{c.num_experts_used} * c.expert_ff),
+        ffn_shared(c.shared_expert_ff),
+        moe_router(std::size_t{c.num_experts} + 1),
+        moe_ids(c.num_experts_used),
+        moe_weights(c.num_experts_used),
+        moe_shared(c.hidden_size),
+        moe_inject(std::size_t{c.hc_count} *
+        spans{norm,      fused,       attention,  hidden,     head,
+              ffn_input, ffn_output,  ffn_gate,   ffn_shared, moe_router,
+              moe_ids,   moe_weights, moe_shared, moe_inject} {}
 };
 void Compare(std::span<const float> actual, std::span<const float> expected,
              const char* stage, double limit) {
@@ -393,6 +403,10 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       Compare(gpu.ffn_output, cpu.ffn_output, "ffn-output",
               std::numeric_limits<double>::infinity());
       Compare(gpu.attention, cpu.attention, "attention-state", 0.002);
+      Compare(gpu.ffn_input, cpu.ffn_input, "ffn-mix", 0.002);
+      Compare(gpu.ffn_gate, cpu.ffn_gate, "ffn-gate", 0.002);
+      Compare(gpu.ffn_shared, cpu.ffn_shared, "ffn-shared", 0.002);
+      Compare(gpu.ffn_output, cpu.ffn_output, "ffn-experts", 0.00005);
       Compare(gpu.hidden, cpu.hidden, "recursive-carry", 0.00005);
       Compare(gpu.head, cpu.head, "head-mixer", 0.00005);
       // The full vocabulary baseline uses the exact production dot arithmetic
@@ -610,6 +624,7 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
               exec.MtpForward(*tail, tokens, 0, {.trace = &tail_row.spans},
                               &error, source),
           error);
+      Hip(hipStreamSynchronize(stream));
       exact(full_row.norm, tail_row.norm, "wide hidden norm");
       exact(full_row.fused, tail_row.fused, "wide fusion");
       exact(full_row.attention, tail_row.attention, "wide attention");
@@ -617,6 +632,13 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       exact(full_row.ffn_output, tail_row.ffn_output, "wide FFN output");
       exact(full_row.hidden, tail_row.hidden, "wide recursive carry");
       exact(full_row.head, tail_row.head, "wide head mixer");
+      exact(full_row.moe_router, tail_row.moe_router, "wide FFN router");
+      exact(full_row.moe_ids, tail_row.moe_ids, "wide FFN ids");
+      exact(full_row.moe_weights, tail_row.moe_weights, "wide FFN weights");
+      exact(full_row.ffn_shared, tail_row.ffn_shared, "wide FFN shexp_up");
+      exact(full_row.moe_shared, tail_row.moe_shared, "wide FFN shared");
+      exact(full_row.moe_inject, tail_row.moe_inject, "wide FFN inject");
+      exact(full_row.ffn_gate, tail_row.ffn_gate, "wide FFN gate");
       const std::array head{
           q::rocm::Executor::MtpHeadItem{tail.get(), {.candidates = &actual}}};
       Require(exec.MtpHeads(head, &error), error);
