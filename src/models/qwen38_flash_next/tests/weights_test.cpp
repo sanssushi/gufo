@@ -18,6 +18,7 @@
 
 namespace qfn = gufo::models::qwen4exp;
 
+namespace {
 
 using gufo::core::GgmlType;
 
@@ -453,6 +454,8 @@ void CheckRoleClassNegatives(const Image& base,
               << " rejected: " << result.error << '\n';
   }
 }
+
+}  // namespace
 
 int main() {
   try {
