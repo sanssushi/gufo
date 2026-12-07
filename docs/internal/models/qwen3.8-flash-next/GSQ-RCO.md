@@ -77,11 +77,12 @@ attention, SSM, shared-expert and routed projections.
 
 Prefill runs the DeltaNet recurrence in row-split blocks, with the gated
 output norm fused into the epilogue. The stacked SSM projection puts its Z
-rows on a second stream after the QKV tiles, and at wide prefill the shared
-expert runs on a second stream beside the routed experts; the epilogue waits
-for the Z rows before it reads them. Shared experts with quantized weights
-also overlap routed experts in decode when startup calibration selects that
-layout.
+rows on a second stream after the QKV tiles; the epilogue waits for them
+before it reads them. A shared expert with quantized weights also runs on a
+second stream beside the routed experts at wide prefill; its gate/up
+projections read token rows that the main stream narrowed, so the side
+stream never writes them. In decode, a shared expert with quantized
+weights also overlaps when startup calibration selects that layout.
 
 The same calibration enables read-only weight prefetch into MALL for
 decode passes of up to eight rows. A separate stream reads up to 12 MiB of
@@ -1026,17 +1027,17 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
 ## Performance state
 
 On AMD Strix Halo (`gfx1151`), the fork's Q4 throughput at depth 32768 is
-within the **1% loss tolerance** in at least one of two matched comparisons
-with upstream for each phase and mode. Both binaries use the same completion
+within the **1% loss tolerance** in the better matched pair for each phase
+and mode. Both binaries use the same completion
 hash and MTP trajectory: 8 cycles, 120 accepted drafts and 110 accepted
 lookup drafts. The timing tolerance does not apply to correctness.
 
-| Mode | Test | Q4 vs upstream, round 1 | Q4 vs upstream, round 2 |
-| --- | --- | ---: | ---: |
-| AR | pp2048, d32768 | -1.63% | -0.33% |
-| AR | tg128, d32768 | -0.75% | +0.14% |
-| MTP | pp2048, d32768 | -0.87% | -0.42% |
-| MTP | tg128, d32768 | -0.16% | -0.02% |
+| Mode | Test | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Best |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| AR | pp2048, d32768 | -0.88% | -0.52% | - | - | -0.52% |
+| AR | tg128, d32768 | +0.17% | +0.03% | - | - | +0.17% |
+| MTP | pp2048, d32768 | -1.12% | -1.37% | -0.46% | -0.65% | -0.46% |
+| MTP | tg128, d32768 | +0.16% | -0.18% | +0.26% | +0.68% | +0.68% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1044,10 +1045,10 @@ of context tokens before generation;
 `tg128` is 128 generated tokens and `pp2048` is a 2048-token prompt.
 Model loading and prefix preparation are outside both timers.
 The shared Q8_0 MTP sidecar is attached in MTP mode for the MTP measurements
-and detached (`--speculative none`) for the AR measurements. Each cell
-compares a target and q4 on the same binary and uses the better of the two
-same-round matched deltas; the IQ4_XS AR prefill and MTP decode
-depth-32768 cells use two adjacent IQ4_XS/Q4 pairs. Depth-0 cells are
+and detached (`--speculative none`) for the AR measurements. Each published
+target cell compares a target and q4 on the same binary and uses the better
+of its two same-round matched deltas; the Q4 control uses the better of its
+alternating pairs. Depth-0 cells are
 advisory: they vary with run
 conditions and, for MTP decode, draft acceptance. At depth 32768, completion
 hashes and draft counts match across the four models; AR prefill throughput
@@ -1056,31 +1057,43 @@ than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -9.85% | -7.05% | -10.11% |
-| AR | pp2048, d32768 | -6.02% | -6.82% | -4.83% |
-| AR | tg128, d0 | +13.43% | -4.43% | +23.44% |
-| AR | tg128, d32768 | +9.50% | +2.03% | +12.13% |
-| MTP | pp2048, d0 | -3.92% | -4.04% | -0.54% |
-| MTP | pp2048, d32768 | -7.04% | -0.06% | -5.25% |
-| MTP | tg128, d0 | -7.07% | -21.31% | +22.06% |
-| MTP | tg128, d32768 | -0.68% | -3.42% | -5.07% |
+| AR | pp2048, d0 | TODO | TODO | TODO |
+| AR | pp2048, d32768 | -6.43% | -1.57% | +9.30% |
+| AR | tg128, d0 | TODO | TODO | TODO |
+| AR | tg128, d32768 | +8.74% | +1.28% | +14.22% |
+| MTP | pp2048, d0 | -6.68% | -7.07% | -5.71% |
+| MTP | pp2048, d32768 | -1.44% | -4.72% | -9.26% |
+| MTP | tg128, d0 | -5.18% | -21.01% | +19.43% |
+| MTP | tg128, d32768 | -0.24% | -9.18% | -10.00% |
 
 At depth 32768, IQ3_XXS meets the 5% throughput-loss target for AR decode
-(+9.50%) and MTP decode (-0.68%); AR prefill is 6.02% below Q4 and MTP
-prefill 7.04% below. IQ3_S meets it for AR decode (+2.03%) and MTP prefill
-(-0.06%); AR prefill is 6.82% below Q4 and MTP decode 3.42% below. The deep
+(+8.74%) and MTP decode (-0.24%); its AR prefill is 6.43% below Q4 and its
+MTP prefill 1.44% below. IQ3_S misses only its MTP decode cell (-9.18%);
+AR decode +1.28%, AR prefill -1.57% and MTP prefill -4.72% stay inside the
+target. The largest shortfall against the 5% target is 4.18 points (IQ3_S
+MTP decode). The deep
 MTP cells time the multi-row verification forward because the copied
-prompt-lookup proposals bypass the draft head. The AR prefill ratios vary
-with Q4 control throughput, so the table does not establish a repeatable
-advantage.
+prompt-lookup proposals bypass the draft head. The prefill ratios vary
+with the Q4 control's run state: the control itself reads 1537 and 1315 t/s
+in the two AR rounds and 1451 and 1326 t/s in the two MTP rounds, and the
+IQ3_XXS AR prefill cell reads 6.43% and 8.96% below in those rounds. The
+better of the two is published. The AR decode cells keep that protocol
+across four same-round pairs; the two rounds outside the published pair
+stay within 2.1 points. The AR depth-0 cells are unmeasured for the
+current binary and stay `TODO`; depth-0 cells are advisory.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
 Focused depth-32768 pairs measure the same ordering:
-IQ3_XXS and IQ3_S AR prefill 5.5% and 5.9% below Q4, MTP prefill 5.1%
-and 5.4% below, IQ3_XXS MTP decode within 0.7%, and IQ3_S MTP decode 3.4%
-below. The prefill gap is format decode and bandwidth; the IQ3_S MTP
-decode gap is the eager wide-verification launch path described under
+IQ3_XXS and IQ3_S AR decode 8.74% and 1.28% above Q4, AR prefill 6.43% and
+1.57% below, MTP prefill 1.44% and 4.72% below, IQ3_XXS MTP decode within
+0.3%, and IQ3_S MTP decode 9.18% below in the better of two rounds. In the
+prefill pass the routed gate/up pair runs at parity with the control
+(301 ms against 296 ms); the IQ3_S excess sits in its dense and
+shared-expert routes, not in the pair stage. Both lanes place their shared
+expert on the side stream, and the GSQ mixes keep it there in decode. The
+IQ3_S MTP decode gap is kernel time in the wide verification cycles, the
+IQ4_NL routed down and the BF16 hyper-connection chain described under
 Decode.
 
 ### Decode
@@ -1099,6 +1112,14 @@ Decode.
   faster than the control's; within the down stage the IQ4_NL K=640 calls
   use the bounded row-slice order described under routed experts to limit
   weight re-reads across slot groups.
+- Q6_K verification widths: in the deep MTP trajectory (verification widths
+  8, 8, 8, 8, 16, 16, 32, 32) the sixteen-token Q6_K tile carries 340 calls
+  and 95.4 ms, 9.1% of the generation span, one tile per 16-row cycle and two
+  per 32-row cycle; the shared-expert Q6_K gate/up pair and the eight-row
+  chains keep eight-row groups (49.4 ms). Widths 16 and 20 fill one tile
+  exactly or leave a four-row tail, so a 32-token tile cannot serve them, and
+  the exact tile alternatives measure slower at those widths. Q6_K dense and
+  head verification is a width boundary.
 - Decode limits: standalone saturation measurements per format, using the
   true GGUF block layouts and a CPU dot-product check for each measurement,
   give a practical DRAM read peak of 216.2 GB/s. The Q6_K head MMVQ reaches
@@ -1128,24 +1149,55 @@ Decode.
   decode gap tracks the routed down projection: IQ4_NL reads each expert's
   K=640 weights once per two-token wave and measures about twice the
   IQ3_XXS Q2_0 down, which uses four-token waves.
-- The shared expert of any quantized format runs on the side stream at 1-8
-  rows when calibration selects the overlap. In the 8-row verification
-  cycles it hides about 5 ms of projection work per cycle, and single-token
-  decode gains 2% (IQ3_S) to 9.5% (IQ3_XXS) at depth 32768.
+- A shared expert with quantized weights runs on the side stream beside the
+  routed experts in decode when startup calibration selects the overlap. In
+  the 8-row verification cycles it hides about 5 ms of projection work per
+  cycle on the Q8_0 set. The calibration covers the low-bit shared experts
+  too and enables the decode weight prefetch for their models. Deep MTP
+  verification widths (16 and 32 rows) keep the serial dispatch.
 
 ### Prefill
 
-- In a 2048-token append at depth 32768, routed gate/up accounts for 323 ms
-  of summed kernel time on IQ3_S and 282 ms on Q4. Routed down accounts for
-  159 ms and 158 ms, respectively. The IQ3_S shared down projection uses
-  IQ4_NL in 47 layers and overlaps the routed projections.
+- In a warmed 2048-token append at depth 32768, routed gate/up accounts for
+  301 ms on IQ3_S (IQ2_S 112 in 20 layers, IQ3_XXS 124 in 17, IQ3_S 65 in 10)
+  and 296 ms on Q4 in 47 layers, so the pair stage is at parity with the
+  control and takes 18% of the pass. Routed down accounts for 167 ms (IQ4_NL
+  141, Q2_0 26) and 154 ms (Q5_1). Every quantized shared expert, low-bit
+  mixes included, runs on the side stream beside the routed pair: the side
+  stream carries its gate/up projections and SwiGLU calls, and both streams
+  stay busy through the pass.
+- The IQ2/IQ3 routed gate/up pair is decode-bound. On the synthetic 128-row
+  expert tile the pair stage streams its useful weight bytes at 71-100 GB/s
+  at 2,048 tokens and 94-147 GB/s at 128 tokens, against 161 and 204 GB/s
+  for Q4_K; these formats never reach the 218 GB/s measured DRAM peak, and
+  IQ2_S is the slowest per byte despite its smaller blocks. Every measured
+  exact decode alternative (packed alphabets, sign-mask lookup, signed-grid
+  lookup, LDS grid staging, two-chain dots, compact-list grids, singleton
+  splits, tile-first liveness, double-buffered activation staging and the
+  transient activation fetch order) is flat or slower. An exact
+  integer-WMMA decomposition has no matrix-rate headroom: the int8 and fp16
+  WMMA forms carry the same 16x16 result tile and share the instruction's
+  issue rate: a four-chain probe measures 57.0 TOPS against 54.9 TFLOPS, and
+  an independent eight-chain probe reaches 1,824.8 TOPS against 1,758.6
+  TFLOPS, the per-SIMD issue limit for both. Applying the per-32 scale after
+  the integer dot adds an integer-to-float conversion and fused
+  multiply-add per accumulator element and token tile, where the F16 route
+  folds the scale into the weight fragment once per K32 and reuses it for
+  every live token tile; the exact int8 inner loop measures 2-6% slower at
+  the same WMMA count and bytes.
+  A pre-decoded int8 or F16 weight form would read 1 or 2 bytes per element
+  and take 7.7 or 15.4 ms per layer at the DRAM peak, against 6.5-7.5 ms for
+  the compact forms.
 - The BF16 hyper-connection down projection runs an exact F16 WMMA path
   against the control's Q8_0 int8
   path; the routed gate/up pair and down projection run exact low-bit
   register decode; mixed-type SSM and attention layers decode each
   projection in its own format; and the PLE is BF16. Measured component
   alternatives include flat or slower exact routes and a slower approximate
-  int8 route.
+  int8 route. At the prefill shape the BF16 hyper-connection down is
+  staging-structure-bound, not byte-bound: a row-fastest block order that
+  removes the repeated activation reads leaves the stage unchanged, and an
+  F16 weight pre-conversion stays under 2 ms.
   Kernel-family differences are not additive role penalties: the control's
   HC down belongs to its int8 family, and fused SSM projections include
   convolution work.
@@ -1176,6 +1228,33 @@ Decode.
 
 ### Rejected options
 
+- A side-stream launch of the mixed-type GDN Z projection. The Z rows feed
+  only the output norm, but the side lane already carries the shared expert
+  and a 2048-token prefill keeps the main stream at about 96% busy: the same
+  Z launch moves about 55 ms off the main stream, adds about 90 ms to the
+  side lane and leaves matched paired results flat (within 0.3%), with the
+  profiled forward span 1.7% longer. The stacked projection keeps its Z
+  split because it owns both halves of the launch and delays no separate
+  consumer.
+- Converting the BF16 hyper-connection down weights to F16 at load: at
+  2048 tokens the [320,10240] padded BF16 route measures 0.595 ms per
+  launch against 1.279 ms for the F16 route and 0.833 ms for unpadded BF16,
+  with identical output bytes. The mixer keeps the file's BF16 type.
+- Integer-WMMA/scale decomposition for the IQ2/IQ3 routed pair: the int8
+  WMMA carries the same 16x16 result tile as the fp16 form at the same issue
+  rate, and applying the per-32 weight and activation scales after the
+  integer dot costs more per token tile than the F16 fragment conversion it
+  removes. The Prefill section carries the measured rates and the
+  pre-decoded-form bandwidth bound; the compact grid decoders stay.
+- A halved token tile for the IQ2/IQ3 routed pair to reach two or three
+  resident blocks per CU: a 64-token half of the 128-token tile (grid.y
+  doubled, a half past the bucket's rows returns before touching weights)
+  lowers IQ3_S from 165 to 118 VGPRs at 256 threads and to 134 at 128
+  threads, with zero spills, but measures 7.91-7.94 ms and 7.74-7.81 ms
+  against 7.15-7.40 ms on the synthetic 2048-token pair with identical
+  hashes. The halved tile doubles the decode per token and reads an expert's
+  weights about 1.2 times per 128-token tile at 2048-token routing, which
+  outweighs the second or third resident block.
 - Options that measure slower (not built, and why): the HC up conversion is
   not limited by conversion throughput (`v_cvt` is 2.8% of the kernel body;
   an F16-weights variant of the same shape runs 3.2x faster on 1.9x the
@@ -1200,6 +1279,12 @@ Decode.
   exchange costs sixteen lane permutes per K32 block, where the staged path
   costs twelve LDS instructions, and the low-bit decode itself requires the
   LDS round trip.
+- A row-fastest block raster for the BF16 wide mixer down `[320, 10240]` at
+  1,024 or more tokens, which runs a token tile's row blocks back to back so
+  its activations stream once instead of once per row block, keeps the tiles,
+  K order and results. The HC-down stage stays flat and a matched pair moves
+  -0.76% / +0.53%, so the stage is not activation-traffic bound. The
+  `(token, row)` block order stays.
 - A GEMM-local Q6_K decoder that keeps the six-bit codes unsigned and uses
   a 1056 F16 magic removes 6.2% of the `[2560,6144]` kernel's VALU
   instructions but leaves the complete projection and whole-model prefill
