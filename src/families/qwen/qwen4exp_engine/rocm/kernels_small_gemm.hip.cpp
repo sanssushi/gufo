@@ -20,8 +20,6 @@ namespace {
 /// One wave per weight row, kSmallGemmRows rows per block: the row is read
 /// once (four consecutive elements per lane per step) while up to eight
 /// tokens accumulate in registers, then a wave reduction per token.
-constexpr unsigned kSmallGemmRows = 4;
-
 template<WeightType type, unsigned tokens, bool grouped = false,
          bool kWhole = false, unsigned kWideSteps = 0>
 __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
