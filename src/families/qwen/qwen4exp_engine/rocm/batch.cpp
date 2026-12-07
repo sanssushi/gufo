@@ -829,6 +829,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           const char* role) const {
   RecordBatchCall(role, w.type, rows, w.rows, w.cols);
   if (rows <= kDecodeRows || w.format_state != nullptr ||
+      IsCopiedQ4DraftHead(w) ||
       (&w == &model_->output() && !model_->output_q6k().empty()))
     return Dense(w, x, out, rows, error);
   if (w.type == core::GgmlType::kBF16 && w.rows == 10240 && w.cols == 320 &&
@@ -861,16 +862,35 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
       // The BF16 hyper-connection down projection: one grid over the batch's
       // eight-row groups, so they fill the device instead of serializing
       // 40-block launches.
+      return true;
+    }
+    // The small projections retain their per-row arithmetic in one grouped
+    // grid. Long-K F16 waves and large BF16 tiles use a different K order.
+    if (w.type == core::GgmlType::kF32 ||
+        (w.type == core::GgmlType::kF16 && (w.rows > 512 || w.cols < 8192)) ||
+        (w.type == core::GgmlType::kBF16 && w.rows < kDecodeGemvMaxRows)) {
+      SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
+                stream_);
+      return true;
+    }
     if (rows > kDecodeRows &&
         qwen4exp_mmq_moe_gated_type(static_cast<int>(w.type)) != 0 &&
+        qwen4exp_mmq_q8_1_bytes(static_cast<int>(rows),
+                                static_cast<int>(w.cols)) <=
             Q8TiledBytes(options_.max_batch, model_->max_q8_cols())) {
       return QuantizeBatch(x, rows, w.cols, error) &&
+             (qwen4exp_mmq_dense_vec_preq(
+                  static_cast<int>(w.type), w.data, s_.x_q8t, out,
+                  static_cast<int>(w.rows), static_cast<int>(rows),
+                  static_cast<int>(w.cols), stream_) == 0 ||
               Fail(error, "batched dense projection failed"));
+    }
     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
       if (!Dense(w, x + static_cast<std::size_t>(r) * w.cols,
                  out + static_cast<std::size_t>(r) * w.rows,
                  std::min(kDecodeRows, rows - r), error))
         return false;
+    }
     return true;
   }
   // More rows than the scratch quantizes at once: project them in chunks

@@ -39,6 +39,15 @@ it; chunk-width exactness depends on this (`test(qwen38-flash-next): cover
 chunk-width exactness` pins it). `mmq_args::mmq_x_request` and the host
 requested-width selection (`mmq.hpp:4085`, `4324-4329`) let the caller pick
 the column-tile width; `qwen4exp_mmq_set_routed_tile_cols` and `dense_tile_cols`
+feed it. The legacy routed planner retains its setup cost of 16; the
+low-bit planner uses 32. Q8_0, Q4_K, Q5_K and Q5_1 routed MMQ use the
+in-place ID prefix scan. Other formats use a separate block-base region
+so the prefix scan can stream read-only counts. The plain
+`quantize_mmq_q8_1` has no SwiGLU input or branch. The separate
+`quantize_mmq_q8_1_silu` forms `silu(x) * x_up` in the gather-quantize;
+keep its arithmetic aligned with `SiluF`/`SwigluKernel` in `kernels.hip.cpp`
+when re-importing. The plain Q8_0 host adapter only dispatches the
+standalone quantizer.
 
 The kernels use native HIP runtime, hipBLAS and HIP numeric types. The
 upstream runtime aliases, NVIDIA capability dispatch and PTX branches have

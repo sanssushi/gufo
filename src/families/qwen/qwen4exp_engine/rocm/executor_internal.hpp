@@ -156,6 +156,7 @@ inline bool Q8DenseType(GgmlType type) {
 inline bool GatedPairDecodeType(GgmlType type, std::uint32_t rows) {
   if (!Q8DenseType(type)) {
     return false;
+  }
   switch (type) {
     case GgmlType::kQ6_K:
       return rows <= 3;
@@ -165,6 +166,7 @@ inline bool GatedPairDecodeType(GgmlType type, std::uint32_t rows) {
       return rows <= 6;
     default:
       return true;
+  }
 /// Extra halves after each wide Q6_K attention-output row.
 inline constexpr std::uint32_t kAttentionOutPad = 32;
 /// The encoding of a mixer's inject weights; F32 also covers absent.
@@ -198,14 +200,21 @@ inline bool HalfRows(GgmlType type) {
 inline bool AttentionUsesMixedHalf(const DeviceLayer& l) {
   if (l.linear) {
     if (!HalfRows(l.ssm_alpha_beta.type)) {
+      return false;
+    }
     if (!l.ssm_in.empty()) {
       return QuantF16Rows(l.ssm_in.type);
+    }
     return QuantF16Rows(l.ssm_qkv.type) && QuantF16Rows(l.ssm_gate.type);
+  }
   if (!l.attn_qkv.empty()) {
     if (!QuantF16Rows(l.attn_qkv.type)) {
+      return false;
+    }
   } else if (!QuantF16Rows(l.attn_q.type) || !QuantF16Rows(l.attn_k.type) ||
              !QuantF16Rows(l.attn_v.type)) {
     return false;
+  }
   return (l.indexer_k.empty() || HalfRows(l.indexer_k.type)) &&
          (l.indexer_q.empty() || HalfRows(l.indexer_q.type));
 inline bool MoeUsesMixedHalf(const DeviceLayer& l) {

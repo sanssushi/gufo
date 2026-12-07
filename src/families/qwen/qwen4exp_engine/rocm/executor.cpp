@@ -889,7 +889,6 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
     s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
@@ -2064,13 +2063,20 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
   for (const DeviceTensor* w : consumers) {
     if (Q8DenseType(w->type)) {
       ++q8_consumers;
+    }
+  }
   // One shared row set when at least two consumers read it; a single
   // consumer quantizes in its own entry, so no pass is added or removed.
   if (q8_consumers > 1) {
     return Quantize(x, n_tokens, k, q, error_msg);
+  }
   q->x = x;
   q->data = nullptr;
   q->n = n_tokens;
   q->k = k;
   return true;
+bool Executor::IsCopiedQ4DraftHead(const DeviceTensor& w) const {
+  return w.type == GgmlType::kQ4_K && w.data != nullptr &&
+         w.data == model_->draft_output().data &&
+         w.data != model_->draft_source().data;
 }  // namespace gufo::models::qwen4exp::rocm
