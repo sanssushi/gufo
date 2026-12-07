@@ -272,11 +272,11 @@ bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
 void Swiglu(float* gate, const float* up, std::size_t count,
             hipStream_t stream);
 /// out[i] = silu(gate[i]) * up[i] as F16 (`count` elements).
-void SwigluHalf(const float* gate, const float* up, __half* out,
-                std::size_t count, hipStream_t stream);
 /// up = silu(gate) * up over F16 rows, computed in F32.
 void SwigluHalfInPlace(const __half* gate, __half* up, std::size_t count,
                        hipStream_t stream);
+void SwigluHalf(const float* gate, const float* up, __half* out,
+                std::size_t count, hipStream_t stream);
 /// silu(gate) * up over n_rows rows of k elements, written only into the
 /// W8A8 tiled Q8 layout `out_q8`; false (nothing launched) unless k % 32 == 0.
 bool SwigluQ8Tiled(const float* gate, const float* up, void* out_q8,
@@ -361,18 +361,6 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {});
-bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
-                      const __half* input, const float* q_gamma,
-                      const float* k_gamma, float* query, float* gate,
-                      __half* keys, __half* values, std::uint32_t n_tokens,
-                      const std::uint32_t* position, float theta, float eps,
-                      std::uint32_t heads, std::uint32_t hidden,
-                      hipStream_t stream,
-                      const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {});
-
-/// Exact Q8_0 HC up projection and F16-input mixer (hidden a multiple of
                       const YarnRope& yarn = {},
                       core::GgmlType type = core::GgmlType::kQ8_0);
 
@@ -408,8 +396,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   WeightType inject_type = WeightType::kF32,
                   std::uint32_t norm_stride = 0);
 
-/// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
-/// F16 or BF16 (staged as F16) weight rows,
+/// F16 activation rows [batch][k], F16 or BF16 (staged as F16) weight rows,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
 /// `input_stride` is the row stride of `x` in half elements; zero means k.
 /// A padded BF16 stride is supported by the wide [320,10240] down projection
@@ -433,9 +420,6 @@ bool HcDownF16SiluGemm(const void* w, const __half* x, __half* out,
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
                   std::size_t input_stride = 0);
-bool DenseF16Gemm(DenseWeights weights_format, const void* w, const __half* x,
-                  float* out, std::size_t batch, std::size_t m, std::size_t k,
-                  hipStream_t stream, std::size_t input_stride = 0);
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
 /// F32 K16 chain per output, in K order for every token: a row's result does
 /// not depend on its position in the batch (BlasLt::Gemm). out is [batch][m].
@@ -471,15 +455,6 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
                      hipEvent_t z_start = nullptr);
-bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
-                     const __half* x, const float* conv_w, const float* history,
-                     float* qkvz, float* convolved, std::uint32_t n_tokens,
-                     std::uint32_t m, std::uint32_t k, std::uint32_t channels,
-                     std::uint32_t kernel, hipStream_t stream,
-                     PassCheckpoints checkpoints = {},
-                     hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
-
 /// The GSQ-RCO K-quant/IQ ssm_in stacks (Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS,
 /// IQ3_S — the dense F16-tile set) take the same fused projection and
 /// boundary pass: their weight tiles decode through DecodeQuantSub16 into
@@ -556,16 +531,16 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
-void SmallGemm(const void* w, WeightType type, const float* x, float* out,
-               std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
-               hipStream_t stream);
-/// SmallGemm of two projections of one input in one launch: a [m_a][k] to
-/// out_a and b [m_b][k] to out_b, each the same as its own SmallGemm. One
-/// F16 token row only; returns false (launching nothing) otherwise.
+/// One decode row of an F16 gate/up pair in a single launch; false when the
+/// shapes or types do not take it.
 bool SmallGemmPair(const void* a, const void* b, WeightType type,
                    const float* x, float* out_a, float* out_b,
                    std::uint32_t n_tokens, std::uint32_t m_a, std::uint32_t m_b,
                    std::uint32_t k, hipStream_t stream);
+
+void SmallGemm(const void* w, WeightType type, const float* x, float* out,
+               std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+               hipStream_t stream);
 
 /// Batched form of the 16-bit few-row long-K waves (the BF16 [320, 10240]
 /// hyper-connection down projection): every eight-row group of `n_tokens`
@@ -1042,6 +1017,13 @@ void SketchQ4K(const void* q4k, void* codes, void* scales, void* row_scales,
 /// Draft logits of empty table slots (table[i] < 0) become -infinity.
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
                      hipStream_t stream);
+
+/// Full-vocabulary logits to the small-head layout, in place: row
+/// prefix + i becomes logits[table[i]], or -infinity for an empty slot
+/// (table[i] < 0). n is at most 1024 (one block).
+void GatherDraftLogits(float* logits, const std::int32_t* table,
+                       std::uint32_t prefix, std::uint32_t n,
+                       hipStream_t stream);
 
 /// Draft head rows back to token IDs: ids[i] >= prefix (a row of the
 /// table_rows-row table) becomes table[ids[i] - prefix]; prefix rows are
