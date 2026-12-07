@@ -1245,19 +1245,25 @@ private:
   /// `layer`: the layer whose experts follow, when its kernels take tiles of
   /// their own (Int8Experts).
   bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
-                  const DeviceLayer* layer = nullptr) const;
+                  const DeviceLayer* layer = nullptr,
+                  bool low_bit = false) const;
   /// The host wait of RouteHints alone (expert counts of a wide pass).
   bool WaitCounts(std::uint32_t n_tokens, std::string* error_msg) const;
-  /// Routed gate/up projections followed by SwiGLU.
+  /// Routed gate/up projections followed by SwiGLU (`swiglu` false leaves
+  /// raw gate/up rows for the down projection's quantize to activate).
   bool GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                     const float* x, const std::int32_t* ids, float* out,
                     std::uint32_t n_tokens, std::uint32_t n_used,
                     std::string* error_msg,
-                    qwen4exp_mmq_progress* launch = nullptr) const;
+                    qwen4exp_mmq_progress* launch = nullptr,
+                    bool swiglu = true) const;
+  /// With non-null `silu_up`, x and silu_up are the raw gate/up pair and
+  /// the tiled projection forms their SwiGLU in its activation quantize.
   bool Experts(const DeviceTensor& w, const float* x, const std::int32_t* ids,
                float* out, std::uint32_t n_rows, std::uint32_t n_used,
                std::uint32_t n_tokens, std::string* error_msg,
-               qwen4exp_mmq_progress* launch = nullptr) const;
+               qwen4exp_mmq_progress* launch = nullptr,
+               const float* silu_up = nullptr) const;
   /// `normed` says the previous Combine already produced m's grouped norm
   /// of res (F32 in s_.xn, or F16 plus tiled Q8 on the wide route).
   /// `half_only` leaves only the F16 copy of `mixed`; `no_f32` keeps its
@@ -2176,7 +2182,6 @@ private:
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
   /// The pending epilogue has the F32 rows of the routed Q4_K kernel.
-  mutable bool moe_pending_f32_{false};
   /// A wide prefill layer may keep its residual as BF16 (s_.res16): the
   /// combines read and write it there; any other reader first expands it
   /// (EnsureRes32). res16_live_: s_.res16, not s_.res, holds the residual.
@@ -2201,6 +2206,8 @@ private:
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.
   mutable bool defer_residual_{false};
   mutable bool res_deferred_{false};
+  /// The pending epilogue reads F32 expert rows (the MMQ down projection).
+  mutable bool moe_f32_rows_{false};
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};

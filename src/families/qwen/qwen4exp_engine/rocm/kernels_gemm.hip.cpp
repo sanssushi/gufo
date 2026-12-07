@@ -627,14 +627,16 @@ struct AttentionProjectionOutput {
 /// committed to LDS (magic-number F16 construction, exact for a Q8_0 code),
 /// and the activations are F16 rows [batch][k], so the matrix cores
 /// accumulate in F32 with no per-block scaling. SSM waves retain their
-/// decoded Q8_0 rows in registers instead of staging them in LDS; F16 weights
-/// skip decoding, stage through LDS on every route and use the same ordered
-/// K16 products. y is [batch][m]; kHcDown stores SiLU(y / 4) there, as F16.
+/// decoded weight rows in registers instead of staging them in LDS. F16 weights
+/// skip decoding and use the same ordered K16 products. y is [batch][m];
+/// kHcDown stores SiLU(y / 4) there, as F16.
 template<int BM, int BN, int BK, int WM, int WN, int kRowGroup = 1,
          bool kHcMix = false, bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
-         bool kYarn = false, bool kF16Weights = false, bool kC12 = false,
-         bool kHcDown = false>
+         bool kYarn = false, bool kStageBf16 = false,
+         core::GgmlType kQType = core::GgmlType::kQ8_0, bool kHcSilu = false,
+         bool kHcNormStrided = false, bool kSeparateKv = false,
+         bool kF16Weights = false, bool kC12 = false, bool kHcDown = false>
 __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     float* __restrict__ y, std::size_t batch, std::size_t m, std::size_t k,
@@ -643,11 +645,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
     PassCheckpoints checkpoint_rows = {}, std::size_t input_stride = 0,
     std::uint32_t first_row_tile = 0, std::uint32_t conv_channels = 0,
-    std::size_t mixed_stride = 0, std::size_t xn_pad = 0) {
+    std::size_t mixed_stride = 0, std::size_t xn_pad = 0,
+    std::size_t norm_stride = 0, float silu_scale = 0.0F,
+    unsigned attention_head_base = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
-  static_assert(!(kF16Weights && (kBf16 || kHalfWeights)));
+  static_assert(!(kStageBf16 && !kHalfWeights),
+                "BF16 source rows ride the raw F16 staging path");
+  static_assert(!(kF16Weights && (kBf16 || kHalfWeights || kC12)));
   // 16-bit weight rows staged as they are: F16, or BF16 with BF16
   // activations. kF16Weights: F16 projection rows (a BF16 projection
   // uploaded as F16) on the Q8_0 routes, with the same single K16 chain.
@@ -660,11 +666,21 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   static_assert(!(kHcDown && (kHcMix || kSsmConv || kAttention)));
   constexpr int kWeightBlockBytes =
       kRawWeights ? 64 : (kC12 ? static_cast<int>(kC12BlockBytes) : 34);
-  constexpr bool kRegisterWeights = kSsmConv && !kF16Weights && !kC12;
-  // Register-held rows are decoded Q8_0 codes only.
+  constexpr bool kRegisterWeights =
+      kSsmConv && kQType == core::GgmlType::kQ8_0 && !kF16Weights && !kC12;
   static_assert(!(kRegisterWeights && kRawWeights));
   static_assert(!kRegisterWeights ||
                 (BM == 256 && BK == 2 && WM == 8 && WN == 1));
+  // The GSQ-RCO K-quant/IQ formats: packed codes staged as int8 (the
+  // QuantSub16 codes) with one (scale, -offset) pair per 16-element
+  // sub-block, dequantized to F16 at the LDS commit like Q8_0's codes.
+  constexpr bool kLowBit = kQType != core::GgmlType::kQ8_0 && !kRawWeights;
+  static_assert(!(kQType != core::GgmlType::kQ8_0 && (kRawWeights || kC12)),
+                "quantized tiles take the staged-code path");
+  // F16 rows of one-block stages (attention, the wide 1 x 4 x 2
+  // tiles) are read at commit: prefetching their 64 bytes per unit across
+  // the matrix work spills those tiles; two-block stages keep the prefetch.
+  constexpr bool kCommitLoad = kF16Weights && BK == 1;
   constexpr int kRowTiles = BM / 16;
   constexpr int kTokTiles = BN / 16;
   constexpr int kWaveRowTiles = kRowTiles / WM;
@@ -704,8 +720,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const RasterTile tile =
-      GroupedRasterTile<BN>(RasterGroupTokens(batch, m, k, kWeightBlockBytes));
+  const RasterTile tile = GroupedRasterTile<BN>(
+      RasterGroupTokens(batch, m, k, kLowBit ? 34 : kWeightBlockBytes));
   const unsigned row_group = tile.row_tile / kRowGroup;
   const unsigned within =
       (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
@@ -728,9 +744,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     // Interleave the four gate streams within the tile, without repacking
     // weights. Each group of four rows produces one mixed hidden element.
     const int weight_row = kHcMix ? (r % 4) * (m_i / 4) + r / 4 : r;
+    const std::size_t row_bytes =
+        kRawWeights ? static_cast<std::size_t>(num_kb) * 64
+        : kC12      ? static_cast<std::size_t>(num_kb) * kC12BlockBytes
+        : kLowBit   ? gufo::hip::QuantRowBytes(kQType, k)
+                    : static_cast<std::size_t>(num_kb) * 34;
     a_ptr[p] =
         w_bytes + static_cast<std::size_t>(a_live[p] ? weight_row : (m_i - 1)) *
-                      static_cast<std::size_t>(num_kb) * kWeightBlockBytes;
+                      row_bytes;
   }
   const std::size_t x_stride = input_stride != 0 ? input_stride : k;
   const __half* b_ptr[kBPer];
@@ -743,16 +764,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
                    : nullptr;
   }
   uint4 a_codes[kAPer][2];
-  // F16 rows of one-block stages (attention, the wide 1 x 4 x 2
-  // tiles) are read at commit: prefetching their 64 bytes per unit across
-  // the matrix work spills those tiles (attention 12.0 -> 8.4 ms at 4,096
-  // tokens). Two-block stages keep the prefetch (2048 x 4096: 6.7 -> 2.7 ms).
-  constexpr bool kCommitLoad = kF16Weights && BK == 1;
   uint4 a_half[kRawWeights && !kCommitLoad ? kAPer : 1][4];
   std::uint32_t a_d[kAPer];
-  uint4 c12_n[kC12 ? kAPer : 1];  // the unit's 32 exponent codes
-  // A C12 chunk holds min(k, 2048) weights: their sign and mantissa bytes,
-  // exponent codes and per-block bases.
+  std::uint32_t a_d2[kLowBit ? kAPer : 1];
+  uint4 c12_n[kC12 ? kAPer : 1];
   const int c12_chunk_blocks = min(num_kb, static_cast<int>(kC12ChunkK / 32));
   // Keep each 16-byte activation load in registers through the LDS store.
   // HIP uint4 aggregate copies can leave a private array on gfx1151.
@@ -786,6 +801,26 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             (j * 16));
         // 0x100: a unit past the rows or K, committed as zeros.
         a_d[p] = live ? chunk[(c12_chunk_blocks * 48) + j] : 0x100U;
+      } else if constexpr (kLowBit) {
+        // The family decoder expands the packed codes of the two
+        // 16-element sub-blocks of this K block; the staged codes stay int8
+        // (the Q8_0 fragment path takes them back out) and each sub-block
+        // carries its own (scale, -offset) pair.
+        gufo::hip::QuantSub16 lo;
+        gufo::hip::QuantSub16 hi;
+        if (live) {
+          gufo::hip::DecodeQuantSub16<true>(kQType, a_ptr[p], 2 * kb, lo);
+          gufo::hip::DecodeQuantSub16<true>(kQType, a_ptr[p], (2 * kb) + 1, hi);
+        } else {
+          lo = {};
+          hi = {};
+        }
+        __builtin_memcpy(&a_codes[p][0], lo.w, 16);
+        __builtin_memcpy(&a_codes[p][1], hi.w, 16);
+        a_d[p] = __builtin_bit_cast(std::uint32_t,
+                                    __floats2half2_rn(lo.scale, -lo.offset));
+        a_d2[p] = __builtin_bit_cast(std::uint32_t,
+                                     __floats2half2_rn(hi.scale, -hi.offset));
       } else {
         const std::uint8_t* blk =
             a_ptr[p] +
@@ -843,7 +878,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       } else if constexpr (kRawWeights) {
 #pragma unroll
         for (int c = 0; c < 4; ++c)
-          s_a[kk][row][swizzle(row, c)] = a_half[p][c];
+          s_a[kk][row][swizzle(row, c)] =
+              kStageBf16 ? Bf16ToHalf8(a_half[p][c]) : a_half[p][c];
       } else if constexpr (kC12) {
         uint4 v[4];
         if (a_d[p] == 0x100U) {
@@ -873,17 +909,39 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         for (int c = 0; c < 4; ++c)
           s_a[kk][row][swizzle(row, c)] = v[c];
       } else {
-        // Q8_0 codes are signed; flipping the sign bit carries q + 128, which
-        // the 1152 magic takes back out.
+        // The signed bytes flip their sign bit, carrying q + 128, which the
+        // 1152 magic takes back out. Q8_0 scales one 32-code block; the
+        // low-bit formats carry one (scale, -offset) pair per 16-element
+        // sub-block, so each half of the K block takes its own pair.
         const std::uint32_t words[8] = {
             a_codes[p][0].x, a_codes[p][0].y, a_codes[p][0].z, a_codes[p][0].w,
             a_codes[p][1].x, a_codes[p][1].y, a_codes[p][1].z, a_codes[p][1].w};
-        const __half2 scale2 = __half2half2(
-            __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[p])));
+        __half2 scale2;
+        __half2 bias2;
+        __half2 scale2_hi;
+        __half2 bias2_hi;
+        if constexpr (kLowBit) {
+          // One (scale, -offset) pair per 16-element sub-block: the first
+          // half of the K block and the second.
+          const __half2 sb0 = __builtin_bit_cast(__half2, a_d[p]);
+          const __half2 sb1 = __builtin_bit_cast(__half2, a_d2[p]);
+          scale2 = __low2half2(sb0);
+          bias2 = __high2half2(sb0);
+          scale2_hi = __low2half2(sb1);
+          bias2_hi = __high2half2(sb1);
+        } else {
+          scale2 = __half2half2(
+              __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[p])));
+          bias2 = zero2;
+          scale2_hi = scale2;
+          bias2_hi = bias2;
+        }
         __half2 h[16];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          CodesToHalves(words[i] ^ 0x80808080U, magic, scale2, zero2, h[2 * i],
+          CodesToHalves(words[i] ^ 0x80808080U, magic,
+                        kLowBit && i >= 4 ? scale2_hi : scale2,
+                        kLowBit && i >= 4 ? bias2_hi : bias2, h[2 * i],
                         h[2 * i + 1]);
         }
         if constexpr (kRegisterWeights) {
@@ -1036,11 +1094,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     constexpr unsigned stride = 36, dim = 256;
     const unsigned kv_heads = attention.kv_heads;
     const unsigned kvwidth = kv_heads * dim;
-    const unsigned gated_rows = static_cast<unsigned>(m / dim) - 2 * kv_heads;
-    const unsigned width = gated_rows / 2 * dim;
     float* scratch = reinterpret_cast<float*>(s_lds);
     float* tile = scratch + wave_id * 16 * stride;
-    const unsigned projection_head = r_block / 256;
+    // The stacked [query|gate ; k ; v] matrix carries every head; separate
+    // K and V matrices start at their global projection head.
+    const unsigned gated_rows =
+        kSeparateKv ? 48u : static_cast<unsigned>(m / dim) - 2 * kv_heads;
+    const unsigned width = gated_rows / 2 * dim;
+    const unsigned projection_head =
+        r_block / 256 + (kSeparateKv ? attention_head_base : 0);
     const bool query =
         projection_head < gated_rows && (projection_head % 2) == 0;
     const bool key = projection_head >= gated_rows &&
@@ -1129,8 +1191,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     return;
   }
 
-  if constexpr (kHcMix) {
-    static_assert(BM == 256 && BN == 128 && BK <= 2 && WM == 4 && WN == 2);
+  if constexpr (kHcMix && BM == 256 && !kHcNormStrided) {
+    static_assert(BN == 128 && BK <= 2 && WM == 4 && WN == 2);
     constexpr unsigned kHiddenTile = BM / 4;
     constexpr unsigned kStreamStride = kHiddenTile + 1;
     constexpr unsigned kPlane = 16 * kStreamStride;
@@ -1240,6 +1302,113 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       }
     }
     return;
+  } else if constexpr (kHcMix) {
+    static_assert((BM == 128 || BM == 256) && BN == 128 && BK == 1 && WM == 4 &&
+                  WN == 2);
+    constexpr unsigned kHiddenTile = BM / 4;
+    // 256 threads cover kHiddenTile/4 tokens per pass, four hidden values
+    // each: 16 tokens for a 256-row tile, 32 for the 128-row BF16 tile.
+    constexpr unsigned kEpilogueTokens = 1024 / kHiddenTile;
+    constexpr unsigned kTilesPerPass = kEpilogueTokens / 16;
+    constexpr unsigned kPassesPerGroup = kWaveTokTiles / kTilesPerPass;
+    static_assert(4096 % BM == 0 && BN % kEpilogueTokens == 0);
+    static_assert(kWaveTokTiles % kTilesPerPass == 0);
+    constexpr unsigned kStreamStride = kHiddenTile + 1;
+    constexpr unsigned kPlane = kEpilogueTokens * kStreamStride;
+    static_assert(4 * kPlane * sizeof(float) <= sizeof(s_lds));
+    float* gates = reinterpret_cast<float*>(s_lds);
+    const std::size_t hidden = m / 4;
+    const auto mix_pass = [&](unsigned token_group, unsigned j0) {
+      if (wave_tok == token_group) {
+#pragma unroll
+        for (unsigned q = 0; q < kTilesPerPass; ++q) {
+#pragma unroll
+          for (int i = 0; i < kWaveRowTiles; ++i) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+              const unsigned row =
+                  (wave_row * kWaveRowTiles + i) * 16 + 2 * l + half_id;
+              gates[(row % 4) * kPlane + (q * 16 + sub_lane) * kStreamStride +
+                    row / 4] = acc[i][j0 + q][l];
+            }
+          }
+        }
+      }
+      __syncthreads();
+      // A half-wave writes all kHiddenTile hidden values of one token. The
+      // stream planes are padded to avoid the gate transpose's LDS bank
+      // conflicts.
+      const unsigned token_in_tile = tid / (kHiddenTile / 4);
+      const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
+      const std::size_t token =
+          t_block + (token_group * kWaveTokTiles + j0) * 16 + token_in_tile;
+      const std::size_t h = r_block / 4 + h_local;
+      if (token < batch) {
+        float4 value{0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+        for (unsigned stream = 0; stream < 4; ++stream) {
+          const float* g =
+              gates + stream * kPlane + token_in_tile * kStreamStride + h_local;
+          const std::size_t xn_row =
+              (kStageBf16 || kHcNormStrided) && norm_stride != 0 ? norm_stride
+                                                                 : m;
+          const float4 v = Load4(xn + token * xn_row + stream * hidden + h);
+          // Preserve the separate mixer's F32 FMA rounding.
+          value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
+          value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
+          value.z = __fmaf_rn(v.z, SigmoidF(g[2]), value.z);
+          value.w = __fmaf_rn(v.w, SigmoidF(g[3]), value.w);
+        }
+        value.x *= 0.25F;
+        value.y *= 0.25F;
+        value.z *= 0.25F;
+        value.w *= 0.25F;
+        if (y != nullptr)
+          *reinterpret_cast<float4*>(y + token * hidden + h) = value;
+        if (mixed_half != nullptr) {
+          *reinterpret_cast<__half2*>(mixed_half + token * hidden + h) =
+              __floats2half2_rn(value.x, value.y);
+          *reinterpret_cast<__half2*>(mixed_half + token * hidden + h + 2) =
+              __floats2half2_rn(value.z, value.w);
+        }
+        if (mixed_q8 != nullptr) {
+          float max_abs = fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)),
+                                fmaxf(fabsf(value.z), fabsf(value.w)));
+#pragma unroll
+          for (int off = 4; off > 0; off >>= 1) {
+            max_abs = fmaxf(max_abs, XorLane(max_abs, off));
+          }
+          const float d = max_abs / 127.0F;
+          const float id = d != 0.0F ? 1.0F / d : 0.0F;
+          const auto q0 = static_cast<unsigned>(static_cast<unsigned char>(
+              static_cast<signed char>(roundf(value.x * id))));
+          const auto q1 = static_cast<unsigned>(static_cast<unsigned char>(
+              static_cast<signed char>(roundf(value.y * id))));
+          const auto q2 = static_cast<unsigned>(static_cast<unsigned char>(
+              static_cast<signed char>(roundf(value.z * id))));
+          const auto q3 = static_cast<unsigned>(static_cast<unsigned char>(
+              static_cast<signed char>(roundf(value.w * id))));
+          const unsigned pos = h % 32;
+          auto* tile = Q8ActTile(mixed_q8, hidden / 32,
+                                 token / kQ8ActTileTokens, h / 32);
+          const std::size_t tl = token % kQ8ActTileTokens;
+          *reinterpret_cast<unsigned*>(tile + (pos >> 4) * 256 + tl * 16 +
+                                       (pos & 15)) =
+              q0 | q1 << 8 | q2 << 16 | q3 << 24;
+          if (pos == 0) {
+            *reinterpret_cast<float*>(tile + kQ8ActScaleOffset +
+                                      tl * sizeof(float)) = d;
+          }
+        }
+      }
+      __syncthreads();
+    };
+#pragma unroll
+    for (unsigned pass = 0; pass < BN / kEpilogueTokens; ++pass) {
+      mix_pass(pass / kPassesPerGroup,
+               (pass % kPassesPerGroup) * kTilesPerPass);
+    }
+    return;
   }
 
   // Transpose the result through LDS, two row tiles at a time, so every
@@ -1290,7 +1459,6 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           static_assert(BM == 256 && BN == 128 && BK == 2 && WM == 8 &&
                         WN == 1);
           static_assert(!kHcMix);
-          // The convolved q|k|v rows; the z rows after them pass through.
           const std::uint32_t channels = conv_channels;
           if (tok < batch) {
 #pragma unroll
@@ -1326,6 +1494,35 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
                     SsmConv4Value(w3, x0.w, x1.w, x2.w, current.w)};
                 *reinterpret_cast<float4*>(conv_out + tok * channels + row) =
                     value;
+              }
+            }
+          }
+        } else if constexpr (kHcSilu) {
+          // The HC down projection's SiLU and F16 narrowing, fused after the
+          // same transpose so each element keeps the separate chain's F32
+          // multiply, exp and reciprocal rounding.
+          auto* half_out = reinterpret_cast<__half*>(y);
+          if (tok < batch && r0 + 32 <= m && ((tok * m) % 2 == 0)) {
+            __half* dst =
+                half_out + (tok * m) + r0 + static_cast<std::size_t>(row_l);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const float4 v = src[q];
+              *reinterpret_cast<__half2*>(dst + q * 4) =
+                  __floats2half2_rn(SiluScaleElement(v.x, silu_scale),
+                                    SiluScaleElement(v.y, silu_scale));
+              *reinterpret_cast<__half2*>(dst + q * 4 + 2) =
+                  __floats2half2_rn(SiluScaleElement(v.z, silu_scale),
+                                    SiluScaleElement(v.w, silu_scale));
+            }
+          } else if (tok < batch) {
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+              const std::size_t r = r0 + static_cast<std::size_t>(row_l + q);
+              if (r < m) {
+                half_out[(tok * m) + r] = __float2half_rn(SiluScaleElement(
+                    tile_scratch[(tok_l * kOutputStride) + row_l + q],
+                    silu_scale));
               }
             }
           }
@@ -1366,15 +1563,17 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   }
 }
 
-/// DenseF16GEMMKernel over Q8_0 codes (false) or F16 projection rows (true).
+/// DenseF16GEMMKernel over Q8_0 codes (0), F16 projection rows (1) or their
+/// 12.25-bit copy (2).
 template<int kW, int BM, int BN, int BK, int WM, int WN, int kRowGroup = 1,
          bool kHcMix = false, bool kSsmConv = false, bool kAttention = false,
          bool kHalfWeights = false, bool kBf16 = false, bool kStrided = false,
          bool kYarn = false, bool kHcDown = false>
 constexpr auto DenseKernel =
     &DenseF16GEMMKernel<BM, BN, BK, WM, WN, kRowGroup, kHcMix, kSsmConv,
-                        kAttention, kHalfWeights, kBf16, kStrided, kYarn,
-                        kW == 1, kW == 2, kHcDown>;
+                        kAttention, kHalfWeights, kBf16, kStrided, kYarn, false,
+                        core::GgmlType::kQ8_0, false, false, false, kW == 1,
+                        kW == 2, kHcDown>;
 
 /// Launches a DenseKernel instantiation with the kernel's trailing
 /// defaults (a function pointer does not carry them).
@@ -1388,11 +1587,14 @@ void LaunchDense(dim3 grid, dim3 block, hipStream_t stream, const void* w,
                  PassCheckpoints checkpoint_rows = {},
                  std::size_t input_stride = 0, std::uint32_t first_row_tile = 0,
                  std::uint32_t conv_channels = 0, std::size_t mixed_stride = 0,
-                 std::size_t xn_pad = 0) {
+                 std::size_t xn_pad = 0, std::size_t norm_stride = 0,
+                 float silu_scale = 0.0F, unsigned attention_head_base = 0) {
   hipLaunchKernelGGL(kKernel, grid, block, 0, stream, w, x, y, batch, m, k, xn,
                      mixed_half, mixed_q8, conv_w, conv_out, attention,
                      checkpoint_rows, input_stride, first_row_tile,
-                     conv_channels, mixed_stride, xn_pad);
+                     checkpoint_rows, input_stride, first_row_tile,
+                     conv_channels, mixed_stride, xn_pad, norm_stride,
+                     silu_scale, attention_head_base);
 }
 
 /// LaunchDense of a plain projection whose rows lie `stride` halves apart.
@@ -1418,6 +1620,111 @@ bool WithDenseWeights(DenseWeights weights_format, Launch&& launch) {
       break;
   }
   return launch.template operator()<0>();
+}
+
+template<core::GgmlType QType, int kRowGroup, bool kSeparateKv>
+void LaunchAttentionF16(const void* weights, const __half* input,
+                        std::uint32_t n_tokens, std::uint32_t rows,
+                        std::uint32_t hidden,
+                        const AttentionProjectionOutput& output,
+                        hipStream_t stream, unsigned head_base,
+                        std::size_t input_stride = 0) {
+  // One 256-row tile per query, gate, key or value head. Four row tiles per
+  // token tile in launch order share each activation tile's read (8.8 to
+  // 7.9 ms at 4,096 tokens); the two-tile K/V matrices launch one tile per
+  // group. One K block per LDS stage halves the stage to 24 KB, so three
+  // blocks share a WGP instead of two (7.8 to 7.3 ms); the K order is
+  // unchanged.
+  const dim3 grid((n_tokens + 127) / 128, rows / 256);
+  if (output.yarn.enabled != 0) {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 1, 8, 1, kRowGroup, false, false, true,
+                            false, false, false, true, false, QType, false,
+                            false, kSeparateKv>),
+        grid, dim3(kThreads), 0, stream, weights, input, nullptr, n_tokens,
+        rows, hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output,
+        PassCheckpoints{}, input_stride, 0, 0, 0, 0, 0, 0.0F, head_base);
+  } else {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 1, 8, 1, kRowGroup, false, false, true,
+                            false, false, false, false, false, QType, false,
+                            false, kSeparateKv>),
+        grid, dim3(kThreads), 0, stream, weights, input, nullptr, n_tokens,
+        rows, hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output,
+        PassCheckpoints{}, input_stride, 0, 0, 0, 0, 0, 0.0F, head_base);
+  }
+}
+
+template<int kRowGroup, bool kSeparateKv = false>
+bool LaunchAttentionType(core::GgmlType type, const void* weights,
+                         const __half* input, std::uint32_t n_tokens,
+                         std::uint32_t rows, std::uint32_t hidden,
+                         const AttentionProjectionOutput& output,
+                         hipStream_t stream, unsigned head_base = 0,
+                         std::size_t input_stride = 0) {
+  switch (type) {
+    case core::GgmlType::kQ8_0:
+      LaunchAttentionF16<core::GgmlType::kQ8_0, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kQ4_K:
+      LaunchAttentionF16<core::GgmlType::kQ4_K, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kQ5_K:
+      LaunchAttentionF16<core::GgmlType::kQ5_K, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kQ6_K:
+      LaunchAttentionF16<core::GgmlType::kQ6_K, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kIQ4_NL:
+      LaunchAttentionF16<core::GgmlType::kIQ4_NL, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kIQ4_XS:
+      LaunchAttentionF16<core::GgmlType::kIQ4_XS, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    case core::GgmlType::kIQ3_S:
+      LaunchAttentionF16<core::GgmlType::kIQ3_S, kRowGroup, kSeparateKv>(
+          weights, input, n_tokens, rows, hidden, output, stream, head_base, input_stride);
+      return true;
+    default:
+      return false;
+  }
+}
+bool AttentionF16Gemm(const void* weights, const __half* input,
+                      const float* q_gamma, const float* k_gamma, float* query,
+                      float* gate, __half* keys, __half* values,
+                      std::uint32_t n_tokens, const std::uint32_t* position,
+                      float theta, float eps, std::uint32_t heads,
+                      std::uint32_t hidden, hipStream_t stream,
+                      const qwen::vision::DeviceRope* rope,
+                      const YarnRope& yarn, core::GgmlType type,
+                      std::uint32_t kv_heads, std::size_t input_stride) {
+  if (!AnyKnownGeometry([&](const Geometry& g) {
+        return (kv_heads == 2 && heads == g.heads) ||
+               (kv_heads == 1 && 2 * heads == g.heads);
+      }) ||
+      hidden % 32 != 0 || n_tokens == 0 || weights == nullptr ||
+      input == nullptr || q_gamma == nullptr || k_gamma == nullptr ||
+      query == nullptr || gate == nullptr || keys == nullptr ||
+      values == nullptr || position == nullptr)
+    return false;
+  const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
+                                         keys,    values,  position, theta,
+                                         eps,     rope,    yarn,     kv_heads};
+  const unsigned row_tiles = 2 * (heads + kv_heads);
+  const std::size_t rows = std::size_t{row_tiles} * 256;
+  if (row_tiles % 4 == 0)
+    return LaunchAttentionType<4>(type, weights, input, n_tokens,
+                                  static_cast<std::uint32_t>(rows), hidden,
+                                  output, stream, 0, input_stride);
+  return LaunchAttentionType<2>(type, weights, input, n_tokens,
+                                static_cast<std::uint32_t>(rows), hidden,
+                                output, stream, 0, input_stride);
 }
 
 template<int kW>
@@ -1544,55 +1851,68 @@ bool HcDownF16Gemm(DenseWeights weights_format, const void* w, const __half* xn,
   });
 }
 
-template<int kW>
-bool HcMixF16GemmImpl(const void* up, const __half* low_rank, const __half* xn,
-                      const float* inject_w, float* mixed, __half* mixed_half,
-                      void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                      std::uint32_t hidden, std::uint32_t rank,
-                      hipStream_t stream, std::size_t half_stride,
-                      std::size_t xn_pad) {
+bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
+                  const void* inject_w, float* mixed, __half* mixed_half,
+                  void* mixed_q8, float* inject, std::uint32_t n_tokens,
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  WeightType up_type, WeightType inject_type,
+                  std::uint32_t norm_stride, std::size_t half_stride,
+                  std::size_t xn_pad) {
   half_stride = half_stride != 0 ? half_stride : hidden;
-  if (n_tokens < (kW == 0 ? 96U : 1U) || hidden == 0 || hidden % 64 != 0 ||
-      rank == 0 || rank % 32 != 0 || up == nullptr || low_rank == nullptr ||
-      xn == nullptr ||
+  if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
+      rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
-      (inject_w != nullptr && inject == nullptr)) {
+      (inject_w != nullptr && inject == nullptr) ||
+      (up_type != WeightType::kQ8_0 && up_type != WeightType::kBF16) ||
+      (up_type == WeightType::kBF16 && (hidden != 2560 || rank != 320))) {
     return false;
   }
-  const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
-  if (grid.y == 32) {
+  // The BF16 up tile halves the row count: 128 rows keep the two K16
+  // accumulator chains and the 128-token width at 128 F32 values per thread.
+  const dim3 grid((n_tokens + 127) / 128, up_type == WeightType::kBF16
+                                              ? 4 * hidden / 128
+                                              : 4 * hidden / 256);
+  if (up_type == WeightType::kBF16) {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<128, 128, 1, 4, 2, 8, true, false, false, true,
+                            false, false, false, true>),
+        grid, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+        4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+        AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
+        xn_pad, norm_stride, 0.0F, 0);
+  } else if (norm_stride != 0 && norm_stride != 4 * hidden) {
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true, false, false, false,
+                            false, false, false, false, core::GgmlType::kQ8_0,
+                            false, true>),
+        grid, dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+        4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+        AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
+        xn_pad, norm_stride, 0.0F, 0);
+  } else if (grid.y == 32) {
     // Qwen4-35B-A3B's 8192 rows: all 32 row tiles of a token tile in launch
     // order share its activation tile. Only the launch order changes.
-    LaunchDense<DenseKernel<kW, 256, 128, kW == 2 ? 2 : 1, 4, 2, 32, true>>(
+    LaunchDense<DenseKernel<0, 256, 128, 1, 4, 2, 32, true>>(
         grid, dim3(kThreads), stream, up, low_rank, mixed, n_tokens, 4 * hidden,
         rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
         AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
         xn_pad);
   } else {
-    LaunchDense<DenseKernel<kW, 256, 128, 1, 4, 2, 8, true>>(
+    LaunchDense<DenseKernel<0, 256, 128, 1, 4, 2, 8, true>>(
         grid, dim3(kThreads), stream, up, low_rank, mixed, n_tokens, 4 * hidden,
         rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
         AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
         xn_pad);
   }
   if (inject_w != nullptr) {
-    const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
-    hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
+    const auto epilogue = HcMixEpilogueF16Entry<false>(
+        inject_type, norm_stride != 0 && norm_stride != 4 * hidden);
+    hipLaunchKernelGGL(epilogue, dim3(HcInjectPartsVec4(hidden), n_tokens),
                        dim3(kThreads), 0, stream, xn, nullptr, inject_w,
-                       nullptr, nullptr, nullptr, inject, hidden,
-                       std::size_t{0}, xn_pad);
+                       nullptr, nullptr, nullptr, inject, hidden, norm_stride,
+                       half_stride, xn_pad);
   }
   return true;
-}
-
-bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
-                  const float* inject_w, float* mixed, __half* mixed_half,
-                  void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  std::size_t half_stride, std::size_t xn_pad) {
-  return HcMixF16GemmImpl<0>(up, low_rank, xn, inject_w, mixed, mixed_half,
-                             mixed_q8, inject, n_tokens, hidden, rank, stream,
-                             half_stride, xn_pad);
 }
 
 bool HcMixF16Gemm(DenseWeights weights_format, const void* up,
@@ -1601,34 +1921,146 @@ bool HcMixF16Gemm(DenseWeights weights_format, const void* up,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
                   std::size_t half_stride, std::size_t xn_pad) {
+  half_stride = half_stride != 0 ? half_stride : hidden;
+  if (weights_format == DenseWeights::kQ8_0 || n_tokens == 0 || hidden == 0 ||
+      hidden % 64 != 0 || rank == 0 || rank % 32 != 0 || up == nullptr ||
+      low_rank == nullptr || xn == nullptr ||
+      (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
+      (inject_w != nullptr && inject == nullptr))
+    return false;
   return WithDenseWeights(weights_format, [&]<int kW>() {
-    return HcMixF16GemmImpl<kW>(up, low_rank, xn, inject_w, mixed, mixed_half,
-                                mixed_q8, inject, n_tokens, hidden, rank,
-                                stream, half_stride, xn_pad);
+    if constexpr (kW == 0)
+      return false;
+    const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
+    if (grid.y == 32) {
+      // Qwen4-35B-A3B's 8192 rows: all 32 row tiles of a token tile in launch
+      // order share its activation tile. Only the launch order changes.
+      LaunchDense<DenseKernel<kW, 256, 128, kW == 2 ? 2 : 1, 4, 2, 32, true>>(
+          grid, dim3(kThreads), stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
+          xn_pad);
+    } else {
+      LaunchDense<DenseKernel<kW, 256, 128, 1, 4, 2, 8, true>>(
+          grid, dim3(kThreads), stream, up, low_rank, mixed, n_tokens,
+          4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, half_stride,
+          xn_pad);
+    }
+    if (inject_w != nullptr) {
+      const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
+      hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
+                         dim3(kThreads), 0, stream, xn, nullptr, inject_w,
+                         nullptr, nullptr, nullptr, inject, hidden,
+                         std::size_t{0}, xn_pad);
+    }
+    return true;
   });
+}
+
+bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
+                  const void* inject_w, float* mixed, __half* mixed_half,
+                  void* mixed_q8, float* inject, std::uint32_t n_tokens,
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  std::size_t half_stride, std::size_t xn_pad) {
+  return HcMixF16Gemm(up, low_rank, xn, inject_w, mixed, mixed_half, mixed_q8,
+                      inject, n_tokens, hidden, rank, stream, WeightType::kQ8_0,
+                      WeightType::kF32, 0, half_stride, xn_pad);
+}
+
+bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
+                        std::size_t batch, std::size_t m, std::size_t k,
+                        hipStream_t stream, WeightType wtype,
+                        std::size_t input_stride) {
+  if (m == 0 || batch == 0 || k == 0 || k % 32 != 0 ||
+      (wtype != WeightType::kF16 && wtype != WeightType::kBF16))
+    return false;
+  const bool strided = input_stride != 0 && input_stride != k;
+  if (strided && (wtype != WeightType::kBF16 || m != 320 || k != 10240 ||
+                  batch < 1024 || input_stride < k || input_stride % 8 != 0))
+    return false;
+  if (wtype == WeightType::kF16) {
+    if (batch >= 1024) {
+      LaunchDense<
+          DenseKernel<0, 128, 128, 2, 2, 4, 1, false, false, false, true>>(
+          dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), stream, w,
+          x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride);
+    } else {
+      LaunchDense<
+          DenseKernel<0, 64, 64, 2, 2, 4, 1, false, false, false, true>>(
+          dim3((batch + 63) / 64, (m + 63) / 64), dim3(kThreads), stream, w, x,
+          out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride);
+    }
+    return true;
+  }
+  // The BF16 mixer up projection at decode: the 64 x 128 plan computes a full
+  // 128-token tile for at most eight rows. A 256 x 16 tile keeps the same
+  // staged BF16 rounding and two K16 accumulator chains at a sixteenth of
+  // the token width.
+  if (m == 10240 && k == 320 && batch <= 8) {
+    const dim3 narrow_grid(static_cast<unsigned int>((batch + 15) / 16),
+                           static_cast<unsigned int>((m + 255) / 256));
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 16, 1, 8, 1, 1, false, false, false, true,
+                            false, false, false, true>),
+        narrow_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+    return true;
+  }
+  // Wide BF16 mixer down projection [320, 10240]: the 128-row tile keeps
+  // the same K16 order and stages BF16 rows to F16 at LDS commit, with two
+  // fewer row blocks per token tile than the 5 x 64 plan at this shape.
+  if (m == 320 && k == 10240 && batch >= 1024) {
+    const dim3 wide_grid(static_cast<unsigned int>((batch + 127) / 128),
+                         static_cast<unsigned int>((m + 127) / 128));
+    if (strided) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
+                              false, true, false, true>),
+          wide_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+          nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+          PassCheckpoints{}, input_stride, 0, 0, 0, 0, 0.0F, 0);
+    } else {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
+                              false, false, false, true>),
+          wide_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+    }
+    return true;
+  }
+  // BF16 rows over the small-K 16-bit shapes (the 2560-wide router, PLE and
+  // indexer matrices): at 512 or more tokens the 128-row tile halves the
+  // activation traffic and measures faster; below that the 64-row tile keeps
+  // the decode waves. The K order per output is unchanged, so the result is
+  // bit-exact against the 64-row tile.
+  if (k <= 4096 && batch >= 512) {
+    const dim3 wide_grid(static_cast<unsigned int>((batch + 127) / 128),
+                         static_cast<unsigned int>((m + 127) / 128));
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
+                            false, false, false, true>),
+        wide_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+    return true;
+  }
+  // 64-row x 128-token tiles (the W8A8 narrow geometry): half the weight
+  // re-reads per token tile of the 64 x 64 plan. The K order per output is
+  // unchanged, so the results stay bit-exact across the plan and every
+  // prefill chunk width.
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + 63) / 64));
+  hipLaunchKernelGGL(
+      (DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false, false, true, false,
+                          false, false, true>),
+      grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+  return true;
 }
 
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
                         hipStream_t stream, std::size_t input_stride) {
-  if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
-    return false;
-  // Wide batches reuse each staged fragment across twice the rows and
-  // tokens (router 0.61 to 0.52 ms, GDN alpha/beta 0.14 to 0.09 ms at 4,096
-  // tokens). Every output keeps its two K16 chains in K order.
-  if (batch >= 1024) {
-    LaunchDense<
-        DenseKernel<0, 128, 128, 2, 2, 4, 1, false, false, false, true>>(
-        dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), stream, w,
-        x, out, batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-        AttentionProjectionOutput{}, PassCheckpoints{}, input_stride);
-    return true;
-  }
-  LaunchDense<DenseKernel<0, 64, 64, 2, 2, 4, 1, false, false, false, true>>(
-      dim3((batch + 63) / 64, (m + 63) / 64), dim3(kThreads), stream, w, x, out,
-      batch, m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-      AttentionProjectionOutput{}, PassCheckpoints{}, input_stride);
-  return true;
+  return UnquantizedF16Gemm(w, x, out, batch, m, k, stream, WeightType::kF16,
+                            input_stride);
 }
 
 bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
@@ -1644,18 +2076,6 @@ bool DenseBf16Gemm(const void* w, const void* x, float* out, std::size_t batch,
                        dim3((batch + 127) / 128, (m + 255) / 256),
                        dim3(kThreads), 0, stream, w,
                        static_cast<const __half*>(x), out, batch, m, k);
-    return true;
-  }
-  if (m % 32 == 0 && m <= 512 && k > 4096) {
-    // The hyper-connection down projection [rank, 4 x hidden] over a whole
-    // prompt: 32-row tiles give its 8 rank tiles and the whole batch enough
-    // blocks to fill the device (64-row tiles left 64 blocks at 2,048
-    // tokens, 1.6 waves on 40 CUs).
-    hipLaunchKernelGGL((DenseF16GEMMKernel<32, 128, 2, 1, 8, 1, false, false,
-                                           false, false, true>),
-                       dim3((batch + 127) / 128, (m + 31) / 32), dim3(kThreads),
-                       0, stream, w, static_cast<const __half*>(x), out, batch,
-                       m, k);
     return true;
   }
   hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,
@@ -1867,4 +2287,307 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
   });
 }
 
+template<WeightType type>
+void LaunchSmallGemmWideGrouped(const void* w, const float* x, float* out,
+                                std::uint32_t rows, std::uint32_t m,
+                                std::uint32_t k, hipStream_t stream) {
+  hipLaunchKernelGGL((SmallGemmWideGroupedKernel<type>),
+                     dim3((m + kSmallGemmRows * kWideGemmRows - 1) /
+                              (kSmallGemmRows * kWideGemmRows),
+                          (rows + kWideGemmTokens - 1) / kWideGemmTokens),
+                     dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k,
+                     rows);
+}
+
+template<core::GgmlType QType>
+void LaunchDenseQuantF16(const void* w, const __half* x, float* out,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         hipStream_t stream, std::size_t input_stride) {
+  if (batch >= 96) {
+    constexpr int kWideBM = 256;
+    constexpr int kBN = 128;
+    const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
+                    static_cast<unsigned int>((m + kWideBM - 1) / kWideBM));
+    if (batch >= 1024 && m == 2560 && k == 6144) {
+      // The output projection's activation is 50 MB at 4,096 tokens. In
+      // grid order the resident blocks each walk a different token tile of
+      // it; walking five row tiles of a token tile first shares each
+      // activation tile between them. Only the launch order changes. The
+      // padded pitch keeps the producer-written rows off the 12 KiB cache
+      // set stride.
+      if (input_stride != 0) {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1, 5, false, false, false,
+                                false, false, true, false, false, QType>),
+            grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+            nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+            PassCheckpoints{}, input_stride);
+      } else {
+        hipLaunchKernelGGL(
+            (DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1, 5, false, false, false,
+                                false, false, false, false, false, QType>),
+            grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      }
+    } else if (batch >= 1024 && m == 2560) {
+      // Shared-expert down: pairs of row tiles per token tile (-11 %).
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 2, false, false, false,
+                              false, false, false, false, false, QType>),
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+    } else {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 1, false, false, false,
+                              false, false, false, false, false, QType>),
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+    }
+    return;
+  }
+  hipLaunchKernelGGL(
+      (DenseF16GEMMKernel<128, 64, 4, 4, 2, 1, false, false, false, false,
+                          false, false, false, false, QType>),
+      dim3(static_cast<unsigned int>((batch + 63) / 64),
+           static_cast<unsigned int>((m + 127) / 128)),
+      dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+}
+
+bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
+                       float* out, std::size_t batch, std::size_t m,
+                       std::size_t k, hipStream_t stream,
+                       std::size_t input_stride) {
+  if (w == nullptr || x == nullptr || out == nullptr || batch == 0 || m == 0 ||
+      !KQuantWmmaType(type) || k == 0 ||
+      k % core::QuantizedBlockElements(type) != 0) {
+    return false;
+  }
+  if (input_stride != 0 && input_stride != k &&
+      (batch < 1024 || m != 2560 || k != 6144 || input_stride < k ||
+       input_stride % 8 != 0)) {
+    return false;
+  }
+  switch (type) {
+    case core::GgmlType::kQ4_K:
+      LaunchDenseQuantF16<core::GgmlType::kQ4_K>(w, x, out, batch, m, k, stream,
+                                                 input_stride);
+      return true;
+    case core::GgmlType::kQ5_K:
+      LaunchDenseQuantF16<core::GgmlType::kQ5_K>(w, x, out, batch, m, k, stream,
+                                                 input_stride);
+      return true;
+    case core::GgmlType::kQ6_K:
+      LaunchDenseQuantF16<core::GgmlType::kQ6_K>(w, x, out, batch, m, k, stream,
+                                                 input_stride);
+      return true;
+    case core::GgmlType::kIQ4_NL:
+      LaunchDenseQuantF16<core::GgmlType::kIQ4_NL>(w, x, out, batch, m, k,
+                                                   stream, input_stride);
+      return true;
+    case core::GgmlType::kIQ4_XS:
+      LaunchDenseQuantF16<core::GgmlType::kIQ4_XS>(w, x, out, batch, m, k,
+                                                   stream, input_stride);
+      return true;
+    case core::GgmlType::kIQ3_S:
+      LaunchDenseQuantF16<core::GgmlType::kIQ3_S>(w, x, out, batch, m, k,
+                                                  stream, input_stride);
+      return true;
+    default:
+      return false;
+  }
+}
+
+template<core::GgmlType QType>
+void LaunchDenseF16Ssm(const void* w, const __half* x, const float* conv_w,
+                       const float* history, float* qkvz, float* convolved,
+                       std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                       std::uint32_t channels, hipStream_t stream,
+                       PassCheckpoints checkpoints,
+                       hipStream_t z_stream = nullptr,
+                       hipEvent_t z_start = nullptr) {
+  // Row-tile pairs per token tile in launch order (-0.9 %).
+  const unsigned token_tiles = (n_tokens + 127) / 128;
+  const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
+  hipLaunchKernelGGL(
+      (DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true, false, false,
+                          false, false, false, false, QType>),
+      dim3(token_tiles, qkv_tiles), dim3(kThreads), 0, stream, w, x, qkvz,
+      n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+      AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
+  if (z_stream != nullptr) {
+    // Start after the QKV tiles: both GEMMs are compute bound, the
+    // recurrence that follows them is not. If the fork cannot be ordered,
+    // the Z tiles stay on `stream`.
+    if (hipEventRecord(z_start, stream) != hipSuccess ||
+        hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
+      z_stream = stream;
+    hipLaunchKernelGGL(
+        (DenseF16GEMMKernel<256, 128, 2, 8, 1, 2, false, true, false, false,
+                            false, false, false, false, QType>),
+        dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), 0, z_stream, w,
+        x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+        AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);
+  }
+  hipLaunchKernelGGL(
+      SsmConvBoundaryKernel,
+      dim3(Blocks(channels / 4), (n_tokens + kSsmProjectionTileTokens - 1) /
+                                     kSsmProjectionTileTokens),
+      dim3(kThreads), 0, stream, qkvz, conv_w, history, convolved, n_tokens,
+      channels, m, channels);
+}
+
+bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
+                          const float* conv_w, const float* history,
+                          float* qkvz, float* convolved, std::uint32_t n_tokens,
+                          std::uint32_t m, std::uint32_t k,
+                          std::uint32_t channels, std::uint32_t kernel,
+                          hipStream_t stream, PassCheckpoints checkpoints,
+                          hipStream_t z_stream, hipEvent_t z_start) {
+  if (n_tokens == 0 || (m != 16384 && m != 10240) || k != 2560 ||
+      channels != 10240 || kernel != kSsmConvTaps || !KQuantWmmaType(type) ||
+      k % core::QuantizedBlockElements(type) != 0 ||
+      (z_stream != nullptr && m != 16384)) {
+    return false;
+  }
+  switch (type) {
+    case core::GgmlType::kQ4_K:
+      LaunchDenseF16Ssm<core::GgmlType::kQ4_K>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    case core::GgmlType::kQ5_K:
+      LaunchDenseF16Ssm<core::GgmlType::kQ5_K>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    case core::GgmlType::kQ6_K:
+      LaunchDenseF16Ssm<core::GgmlType::kQ6_K>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    case core::GgmlType::kIQ4_NL:
+      LaunchDenseF16Ssm<core::GgmlType::kIQ4_NL>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    case core::GgmlType::kIQ4_XS:
+      LaunchDenseF16Ssm<core::GgmlType::kIQ4_XS>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    case core::GgmlType::kIQ3_S:
+      LaunchDenseF16Ssm<core::GgmlType::kIQ3_S>(
+          w, x, conv_w, history, qkvz, convolved, n_tokens, m, k, channels,
+          stream, checkpoints, z_stream, z_start);
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HcDownF16SiluGemm(const void* w, const __half* x, __half* out,
+                       std::size_t batch, std::size_t m, std::size_t k,
+                       hipStream_t stream, WeightType wtype,
+                       std::size_t input_stride, float scale) {
+  if (m != 320 || k != 10240 || batch < 96 ||
+      (wtype != WeightType::kF16 && wtype != WeightType::kBF16)) {
+    return false;
+  }
+  const bool strided = input_stride != 0 && input_stride != k;
+  if (strided && (wtype != WeightType::kBF16 || batch < 1024 ||
+                  input_stride < k || input_stride % 8 != 0)) {
+    return false;
+  }
+  auto* half_out = reinterpret_cast<float*>(out);
+  if (wtype == WeightType::kBF16 && batch >= 1024) {
+    const dim3 wide_grid(static_cast<unsigned int>((batch + 127) / 128),
+                         static_cast<unsigned int>((m + 127) / 128));
+    if (strided) {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
+                              false, true, false, true, core::GgmlType::kQ8_0,
+                              true>),
+          wide_grid, dim3(kThreads), 0, stream, w, x, half_out, batch, m, k,
+          nullptr, nullptr, nullptr, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, input_stride, 0, 0,
+          0, 0, 0, scale, 0);
+    } else {
+      hipLaunchKernelGGL(
+          (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
+                              false, false, false, true, core::GgmlType::kQ8_0,
+                              true>),
+          wide_grid, dim3(kThreads), 0, stream, w, x, half_out, batch, m, k,
+          nullptr, nullptr, nullptr, nullptr, nullptr,
+          AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0, 0, 0, 0,
+          scale, 0);
+    }
+    return true;
+  }
+  // The 64-row x 128-token plan that UnquantizedF16Gemm uses for this down
+  // projection outside the wide BF16 branch. BF16 rows round to F16 as they
+  // are staged; F16 rows pass through unchanged.
+  const dim3 grid(static_cast<unsigned int>((batch + 127) / 128),
+                  static_cast<unsigned int>((m + 63) / 64));
+  if (wtype == WeightType::kBF16) {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,
+                                           false, true, false, false, false,
+                                           true, core::GgmlType::kQ8_0, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, half_out, batch,
+                       m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+                       AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0,
+                       0, 0, 0, scale, 0);
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,
+                                           false, true, false, false, false,
+                                           false, core::GgmlType::kQ8_0, true>),
+                       grid, dim3(kThreads), 0, stream, w, x, half_out, batch,
+                       m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
+                       AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0,
+                       0, 0, 0, scale, 0);
+  }
+  return true;
+}
+
+bool AttentionMixedF16Gemm(const void* q_weights, const void* k_weights,
+                           const void* v_weights, const __half* input,
+                           const float* q_gamma, const float* k_gamma,
+                           float* query, float* gate, __half* keys,
+                           __half* values, std::uint32_t n_tokens,
+                           const std::uint32_t* position, float theta,
+                           float eps, hipStream_t stream,
+                           const qwen::vision::DeviceRope* rope,
+                           const YarnRope& yarn, core::GgmlType q_type,
+                           core::GgmlType k_type, core::GgmlType v_type) {
+  if (n_tokens == 0 || q_weights == nullptr || k_weights == nullptr ||
+      v_weights == nullptr || input == nullptr || q_gamma == nullptr ||
+      k_gamma == nullptr || query == nullptr || gate == nullptr ||
+      keys == nullptr || values == nullptr || position == nullptr)
+    return false;
+  // Q and gate alternate within each query head (heads 0-47); K and V carry
+  // the same two heads under their global projection numbers. Each matrix
+  // addresses its own rows locally, while the global head selects the
+  // epilogue destination.
+  const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
+                                         keys,    values,  position, theta,
+                                         eps,     rope,    yarn};
+  // A separate Q matrix carries all 48 query/gate heads: the stacked QKV
+  // layout's trailing K/V heads do not apply to it.
+  if (!LaunchAttentionType<4, true>(q_type, q_weights, input, n_tokens, 12288,
+                                    2560, output, stream))
+    return false;
+  if (!LaunchAttentionType<1, true>(k_type, k_weights, input, n_tokens, 512,
+                                    2560, output, stream, 48))
+    return false;
+  return LaunchAttentionType<1, true>(v_type, v_weights, input, n_tokens, 512,
+                                      2560, output, stream, 50);
+}
+
+bool SmallGemmWideBatch(const void* w, WeightType type, const float* x,
+                        float* out, std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, hipStream_t stream) {
+  if (type != WeightType::kBF16 || n_tokens <= kWideGemmTokens || m > 512 ||
+      k < 8192) {
+    return false;
+  }
+  LaunchSmallGemmWideGrouped<WeightType::kBF16>(w, x, out, n_tokens, m, k,
+                                                stream);
+  return true;
+}
 }  // namespace gufo::models::qwen4exp::rocm

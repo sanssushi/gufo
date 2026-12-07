@@ -131,7 +131,7 @@ struct Executor::PinnedInputGuard {
       executor->defer_residual_ = false;
       executor->res_deferred_ = false;
       executor->moe_pending_ = false;
-      executor->moe_pending_f32_ = false;
+      executor->moe_f32_rows_ = false;
       executor->DropReadyQ8();
     }
   }
@@ -545,7 +545,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto mixed_ready = mixed_q8_ready_;
   const auto pending = pending_combine_;
   const auto moe_pending = moe_pending_;
-  const bool moe_pending_f32 = moe_pending_f32_;
+  const bool moe_f32_rows = moe_f32_rows_;
   const auto defer = defer_residual_;
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
@@ -642,7 +642,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   mixed_q8_ready_ = mixed_ready;
   pending_combine_ = pending;
   moe_pending_ = moe_pending;
-  moe_pending_f32_ = moe_pending_f32;
+  moe_f32_rows_ = moe_f32_rows;
   defer_residual_ = defer;
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;

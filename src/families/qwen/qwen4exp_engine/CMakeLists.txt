@@ -43,6 +43,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/kernels_routed_int8.hip.cpp
   rocm/kernels_small_gemm.hip.cpp
   rocm/kernels_step_reader.hip.cpp
+  rocm/kernels_gsq.hip.cpp
   rocm/kernels_moe.hip.cpp
   rocm/w8a8_wave64.hip)
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
@@ -117,6 +118,7 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   gufo_qwen_hip_common
   gufo_cache_hip
   gufo_compare
+  gufo_ext_runtime
   hip::host
   roc::hipblas
   roc::hipblaslt)
