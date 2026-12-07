@@ -180,7 +180,7 @@ Facts that shape the implementation:
 - `FormatOf` maps each type to its block geometry (elements and bytes):
   Q5_0 {32,22}, Q2_0 {64,18}, IQ2_XXS {256,66}, IQ2_XS {256,74}, IQ2_S {256,82},
   IQ3_XXS {256,98}, IQ3_S {256,110}, IQ4_XS {256,136}. The values duplicate
-  `quant::QuantizedBlockElements`/`QuantizedRowBytes`; the two definitions
+  `core::QuantizedBlockElements`/`QuantizedRowBytes`; the two definitions
   agree.
 - Per-role allowed-type lists. The lists cover the GSQ mixes, UD-Q4_K_XL
   and UD-IQ4_XS. Q5_0 is accepted for routed down projections only. The
@@ -1329,7 +1329,7 @@ re-imports must re-apply the recorded blocks.
 ## Known quirks and accepted limitations
 
 - `weights.cpp` `FormatOf` block geometry duplicates
-  `quant::QuantizedBlockElements`/`QuantizedRowBytes`; this is an intentional
+  `core::QuantizedBlockElements`/`QuantizedRowBytes`; this is an intentional
   duplicate and the values agree.
 - Q2_0 uses type id 42; keep its format handling isolated in the quant layer.
 - Multi-session batched decode keeps eight-row dense waves: the adapter's
@@ -1355,7 +1355,7 @@ re-imports must re-apply the recorded blocks.
 
 | Area | Files |
 | --- | --- |
-| Type layer | `src/core/gguf_reader.hpp`, `src/core/quant/ggml_dequant.{hpp,cpp}` |
+| Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}` |
 | Loader | `src/models/qwen38_flash_next/weights.cpp` (`FormatOf`, role allowlists), `kernels/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`) |
 | Adapter (gufo-owned) | `kernels/rocm/mmq/qfn_mmq.h`, `qfn_mmq.hip.cpp`, `mmvq.hip.cpp`, `quantize.hip.cpp` |
 | Vendored MMQ | `kernels/rocm/mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
