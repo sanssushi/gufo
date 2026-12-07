@@ -1,3 +1,9 @@
+> [!NOTE]
+>
+>
+> Branch `feat/gsq-rco` is kept rebased onto upstream `main`, so every sync rewrites its history. The solution is informed by [Aristo94/GSQHalo.cpp](https://github.com/Aristo94/GSQHalo.cpp).
+> For details, see [docs/internal/models/qwen3.8-flash-next/GSQ-RCO.md](docs/internal/models/qwen3.8-flash-next/GSQ-RCO.md).
+
 # Gufo: The ***Open Source*** Strix Halo AI engine
 
 <p align="center">
