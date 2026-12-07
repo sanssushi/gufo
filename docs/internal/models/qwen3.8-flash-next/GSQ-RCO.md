@@ -1075,6 +1075,13 @@ advantage.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
+Focused depth-32768 pairs measure the same ordering:
+IQ3_XXS and IQ3_S AR prefill 5.5% and 5.9% below Q4, MTP prefill 5.1%
+and 5.4% below, IQ3_S MTP decode 5.5% below, and IQ3_XXS MTP decode
+within 0.3%. The prefill gap is format decode and bandwidth; the IQ3_S MTP
+decode gap is the eager wide-verification launch path described under
+Decode.
+
 ### Decode
 
 - Decode execution: BF16 HC-down runs one grouped wide grid over the batch's
@@ -1108,6 +1115,13 @@ threshold.
   16-bit GEMV (629 MB at 84 GB/s, against the control's Q8_0 320 MB at
   182 GB/s). Its two-rows-per-wave form reaches 116 GB/s with a cold cache;
   the faster double-tile variant is not worth the extra code.
+- Deep MTP verification: target verification cycles above eight rows run
+  eagerly, so the BF16 hyper-connection chain there issues separate combine,
+  down, SiLU, up and mix-epilogue kernels. At depth 32768 the Q4 and IQ3_S
+  deep generations match within 0.5% in GPU kernel time, while IQ3_S issues
+  about 60% more dispatches and its wall time is about 6% higher.
+  Generations of 32 and 64 tokens show no gap; the gap appears at 128
+  tokens. Cycles at widths up to eight rows are graph-captured.
 
 ### Prefill
 
@@ -1260,6 +1274,23 @@ threshold.
   an independent byte-sign oracle and the routed operator checks, but
   synthetic gate/up and real-model prefill screens show no stable gain.
   The existing sign-mask expansion stays.
+- Low-bit routed gate/up tile-first liveness, checking each stage's live
+  token tiles once, preserves the routed operator checks and the synthetic
+  output hashes. The dominant IQ2_S gate/up measures 7.560/7.465 ms against
+  7.432/7.395 ms, IQ3_XXS is flat and IQ3_S is modestly faster. The
+  existing per-tile checks stay.
+- Double-buffered low-bit routed activation staging in LDS preserves the
+  synthetic output hashes. IQ2_S and IQ3_XXS are mixed or flat; IQ3_S
+  gate/up measures 7.654/7.679 ms against 7.512/8.037 ms. The single
+  activation stage stays.
+- Packed IQ4_NL shared-down staging, which loads one block ahead and
+  delays nibble decode to the LDS commit, measures 110.58 ms summed on the
+  shared down against 150.98 ms for the per-half lookup route. The matched
+  two-depth IQ3_S prefill moves -0.43% / +0.83% because the shared down
+  overlaps routed work; the per-half lookup stays.
+- Running the mixed-type SSM gate on the existing side stream preserves
+  the deep completions and trajectories but moves matched two-depth IQ3_S
+  prefill by -0.38% / +0.96%. The separate launch stays.
 - Iterative-ILP scheduling on a standalone Q6_K sixteen-token verification
   tile preserves finite output bytes on the real [6144,2560] projection and
   [248320,2560] head at 16 and 20 rows. The projection measures 104.04/151.75
