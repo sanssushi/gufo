@@ -108,6 +108,11 @@ static __global__ void mm_ids_bounds_kernel(
     }
 }
 
+        const int32_t * __restrict__ block_counts, int32_t * __restrict__ block_bases,
+        int32_t * __restrict__ expert_bounds,
+    // experts for the bounds. The per-block bases land beside the counts so
+    // the scan streams read-only loads and plain stores.
+            block_bases[b * (n_experts + 1) + e] = running;
 static __global__ void mm_ids_scatter_kernel(
         const int32_t * __restrict__ ids, const int32_t * __restrict__ local_rank,
         const int32_t * __restrict__ block_counts,
@@ -161,6 +166,10 @@ static void launch_mm_ids_helper_scan(
     mm_ids_scatter_kernel<<<n_blocks, kIdsRowsPerBlock, 0, stream>>>(
         ids, local_rank, block_counts, expert_bounds, ids_src1, ids_dst, n_rows,
         n_experts, n_expert_used, nchannels_y, si1, sis1);
+    const size_t need = (size_t)n_rows + (size_t)n_blocks * (n_experts + 1) * 2;
+    int32_t * block_bases = block_counts + (size_t)n_blocks * (n_experts + 1);
+        block_counts, block_bases, expert_bounds, n_blocks, n_experts);
+        ids, local_rank, block_bases, expert_bounds, ids_src1, ids_dst, n_rows,
 }
 
 void ggml_hip_launch_mm_ids_helper(

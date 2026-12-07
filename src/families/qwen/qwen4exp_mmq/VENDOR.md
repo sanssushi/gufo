@@ -11,6 +11,17 @@ Q4_K, Q5_K, Q5_1 and Q8_0 routed expert projections, including the paired
 Q4_K gate/up path. `qwen4exp_ggml_stubs.*` supplies the minimal context and scratch
 pool without the ggml graph runtime. Gufo owns scheduling and HIP graphs.
 
+Local additions beyond the import (GSQ-RCO support) live beside their
+upstream neighbors: `block_q2_0` plus `QK2_0`/`QI2_0`/`QR2_0` in
+`ggml-common.h`, `load_tiles_q2_0` and the `mmq_type_traits` case in
+`mmq.hpp`, `vec_dot_q2_0_q8_1` with `VDR_Q2_0_Q8_1_MMVQ`/`VDR_Q2_0_Q8_1_MMQ`
+in `vecdotq.hpp`, and the `ggml_hip_type_traits` case in `common.hpp`. Q2_0
+with `__fadd_rn`/`__fmaf_rn` (every typed vec-dot case in `mmq.hpp` from
+~line 520, plus the `vecdotq.hpp` impls) so `-ffast-math` cannot reassociate
+it; chunk-width exactness depends on this (`test(qwen38-flash-next): cover
+chunk-width exactness` pins it). `mmq_args::mmq_x_request` and the host
+requested-width selection (`mmq.hpp:4085`, `4324-4329`) let the caller pick
+
 The kernels use native HIP runtime, hipBLAS and HIP numeric types. The
 upstream runtime aliases, NVIDIA capability dispatch and PTX branches have
 been removed; retained matrix fragments use AMD WMMA/MFMA. Headers use the
@@ -18,7 +29,7 @@ been removed; retained matrix fragments use AMD WMMA/MFMA. Headers use the
 
 When importing an upstream fix, preserve the Gufo namespace, adapter and
 HIP-only dispatch, update the pin, and run the operator tests of every model
-that links this tier (`tests/models/qwen38_flash_next/` and
+that links this tier (`tests/models/qwen4exp/` and
 `tests/models/qwen4_35b_a3b/`) plus the AR/MTP session replay.
 The routed GEMM test compares supported formats against a floating-point
 reference and checks the paired adapter against two separate projections.

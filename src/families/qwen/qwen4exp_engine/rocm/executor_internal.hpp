@@ -137,6 +137,7 @@ inline bool UnpaddedQ8(std::uint32_t k) {
          qwen4exp_mmq_q8_1_bytes(1, static_cast<int>(k)) == k / 32 * 36;
 }
 
+  return qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
 /// Key-tile splits per row of a narrow attention batch (decode at depth).
 inline constexpr std::uint32_t kAttnSplits = 8;
 /// The dense F16 WMMA routes' weight rows: Q8_0 codes, or a BF16 projection

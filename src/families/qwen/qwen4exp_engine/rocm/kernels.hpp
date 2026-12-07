@@ -91,6 +91,7 @@ void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      hipStream_t stream);
 
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
+/// Values mirror core::GgmlType and the adapter's ggml_type; keep in sync.
 enum class WeightType : std::uint32_t {
   kF32 = 0,
   kF16 = 1,
@@ -99,7 +100,15 @@ enum class WeightType : std::uint32_t {
   kQ4_K = 12,
   kQ5_K = 13,
   kQ6_K = 14,
+  kIQ2_XXS = 16,
+  kIQ2_XS = 17,
+  kIQ3_XXS = 18,
+  kIQ4_NL = 20,
+  kIQ3_S = 21,
+  kIQ2_S = 22,
+  kIQ4_XS = 23,
   kBF16 = 30,
+  kQ2_0 = 42,
 };
 
 /// Byte ranges a decode pass reads soon (weights): PrefetchRanges reads them
@@ -185,14 +194,18 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
 /// the stream weights land in defer_w, and true is returned. The update is
 /// then owed by HcCombineMoeF16 (prior_out, prior_w) or HcApplyDeferred.
 /// A deferring combine given `inject_w` also writes the next mixer's
-/// inject partials to `inject_out` (see HcCombineMoeF16). A non-null
+/// inject partials to `inject_out` (see HcCombineMoeF16); `inject_w` holds
+/// F32 or BF16 weights, selected by `inject_type`, and `norm_stride` is the
+/// row stride of `xn` in halves (zero means streams * hidden). A non-null
 /// `res16` (with defer_w) reads the residual from its BF16 rows instead.
 bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w = nullptr, float* inject_out = nullptr,
-                  const float* inject_w = nullptr,
+                  const void* inject_w = nullptr,
+                  WeightType inject_type = WeightType::kF32,
+                  std::uint32_t norm_stride = 0,
                   const std::uint16_t* res16 = nullptr);
 /// res16 (BF16 bits of `count` residual values, count % 4 == 0) as F32.
 void ExpandRes16(const std::uint16_t* src, float* dst, std::size_t count,
@@ -222,8 +235,20 @@ bool HcCombineMoeF16(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
     const float* prior_out = nullptr, const float* prior_w = nullptr,
-    float* inject_out = nullptr, const float* inject_w = nullptr,
+    float* inject_out = nullptr, const void* inject_w = nullptr,
+    WeightType inject_type = WeightType::kF32, std::uint32_t norm_stride = 0,
     std::uint16_t* res16 = nullptr, bool res16_in = false);
+/// HcCombineMoeF16 over F32 expert rows (the quantized mixes' MMQ down
+/// projection): the block output is MoeEpilogueVec4's result, formed in
+/// registers and never written.
+bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
+                     const float* shared_out, const float* gate,
+                     std::uint32_t gate_stride, std::uint32_t used,
+                     const float* inject, std::uint32_t inject_parts,
+                     const float* gamma, __half* xn, void* xn_q8,
+                     std::uint32_t n_tokens, std::uint32_t hidden,
+                     std::uint32_t streams, float eps, hipStream_t stream,
+                     std::uint32_t norm_stride = 0);
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
@@ -410,11 +435,10 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// projection's F32 output over the same rows) turns it into
 /// silu(gate) * result.
 /// `tile_rows` is the token rows per tile the map was built with: 16 or 48,
-/// or 128 for the prefill down projection and Q8_0 gate/up (Q5_1/Q8_0, F16
-/// output and no `swiglu_gate`). Every tile height gives each row the same
-/// bits.
-/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
-/// and tile widths return false.
+/// or 128 for the prefill down projection (Q5_0/Q5_1/Q8_0/Q2_0/IQ4_NL,
+/// F16 output and no `swiglu_gate`), and 64 for the GSQ low-bit formats.
+/// Every tile height gives each row the same bits. `RoutedF16Type` defines the
+/// accepted formats and their K block rules.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
@@ -422,8 +446,12 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream);
 
-/// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. Uses the same
-/// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
+/// True when the compacted routed F16 WMMA route runs `type` matrices whose
+/// rows hold `k` elements (whole quant blocks and a whole two-block K stage).
+/// This is the canonical format set of RoutedF16Gemm/RoutedGatedF16Gemm.
+bool RoutedF16Type(core::GgmlType type, std::size_t k);
+/// Paired gate/up GEMM with SwiGLU and F16 output. Uses the same routing
+/// layout as RoutedF16Gemm, with 128 token rows per tile. The two
 /// projections share one launch and never materialize the gate output;
 /// every row equals the separate gate and up launches bit for bit.
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
@@ -433,6 +461,15 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
 
+/// Tile-height selecting overload: 128 for every supported format, 64 for
+/// the GSQ low-bit formats.
+bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
+                        const __half* x, const std::int32_t* tiles,
+                        std::uint32_t n_tiles, std::uint32_t tile_rows,
+                        const std::int32_t* pad_bounds,
+                        const std::int32_t* rows_in,
+                        const std::int32_t* rows_out, __half* out,
+                        std::size_t m, std::size_t k, hipStream_t stream);
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,

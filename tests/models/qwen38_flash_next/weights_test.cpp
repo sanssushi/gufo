@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 

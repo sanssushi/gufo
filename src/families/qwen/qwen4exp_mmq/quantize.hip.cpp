@@ -109,6 +109,11 @@ static __global__ void quantize_q8_1_by_expert(
     }
 }
 
+// qwen38 local: x * sigmoid(x) * up, matching gufo's SiluF/SwigluKernel
+// exactly so a SwiGLU formed here leaves the same codes as the separate
+// activation pass feeding the plain quantize.
+static __device__ __forceinline__ float silu_mul(const float x, const float u) {
+    return (x * (1.0f / (1.0f + __expf(-x)))) * u;
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
@@ -206,6 +211,13 @@ static __global__ void quantize_mmq_q8_1(
     }
 }
 
+        const float * __restrict__ x, const float * __restrict__ x_up,
+        const int32_t * __restrict__ ids, void * __restrict__ vy,
+    const float4 xv = i0 < ne00 ? x4[(i03*s03 + i02*s02 + i01*s01 + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = xv;
+        const float4 u = ((const float4 *) x_up)[(i03*s03 + i02*s02 + i01*s01 + i00)/4];
+        xi = make_float4(silu_mul(xv.x, u.x), silu_mul(xv.y, u.y),
+                         silu_mul(xv.z, u.z), silu_mul(xv.w, u.w));
 void quantize_row_q8_1_hip(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
