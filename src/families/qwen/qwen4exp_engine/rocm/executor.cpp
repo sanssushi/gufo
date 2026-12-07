@@ -1234,7 +1234,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         return l.shexp_gate.type == GgmlType::kQ8_0 &&
                l.shexp_up.type == GgmlType::kQ8_0 &&
                l.shexp_down.type == GgmlType::kQ8_0;
-      }))
+  // Only a quantized shared-expert set can overlap decode (see Moe).
     return true;
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
@@ -1914,6 +1914,13 @@ const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
 void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
   mixed_q8_ready_ = {};
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
+  shexp_half_ready_ = false;
+  inject_fused_ = nullptr;
+  defer_residual_ = false;
+  res_deferred_ = false;
+  moe_pending_ = false;
   pending_combine_ = {};  // a cancelled pass may have left one
 }
 

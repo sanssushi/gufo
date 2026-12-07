@@ -2208,6 +2208,7 @@ static void LaunchWmmaCausalAttention(
                                                 false, kQueryHeads>),
                      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache,
                      mask, mask_words, out, start_pos, n_tokens, first_group);
+  return true;
 }
 
 bool WmmaCausalAttention(const float* q, const float* gate,

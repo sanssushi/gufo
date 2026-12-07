@@ -2438,11 +2438,55 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (!Moe(l, s_.mixed, s_.block_out, tail_rows, error_msg, last_only)) {
     return false;
   }
+  if (trace && !trace->moe_router.empty() &&
+      !copy_trace(s_.router + static_cast<std::size_t>(tail_rows - 1) *
+                                  (c.num_experts + 1),
+                  trace->moe_router))
+    return false;
+  if (trace && !trace->moe_ids.empty() &&
+      !copy_trace(reinterpret_cast<const float*>(
+                      s_.ids + static_cast<std::size_t>(tail_rows - 1) *
+                                   c.num_experts_used),
+                  trace->moe_ids))
+    return false;
+  if (trace && !trace->moe_weights.empty() &&
+      !copy_trace(s_.weights + static_cast<std::size_t>(tail_rows - 1) *
+                                   c.num_experts_used,
+                  trace->moe_weights))
+    return false;
+  if (trace && !trace->moe_shared.empty() &&
+      !copy_trace(s_.shexp_out +
+                      static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
+                  trace->moe_shared))
+    return false;
+  if (trace && !trace->moe_inject.empty() &&
+      !copy_trace(s_.inject + static_cast<std::size_t>(tail_rows - 1) *
+                                  c.hc_count * inject_parts_,
+                  trace->moe_inject))
+    return false;
   Combine(s_.mtp_res, nullptr, tail_rows);
   if (trace &&
       !copy_trace(s_.block_out +
                       static_cast<std::size_t>(tail_rows - 1) * c.hidden_size,
                   trace->ffn_output))
+    return false;
+  if (trace && !trace->ffn_gate.empty() &&
+      !Check(
+          hipMemcpyAsync(trace->ffn_gate.data(),
+                         s_.gate_e + static_cast<std::size_t>(tail_rows - 1) *
+                                         c.num_experts_used * c.expert_ff,
+                         trace->ffn_gate.size() * sizeof(float),
+                         hipMemcpyDeviceToHost, stream_),
+          "MTP expert gate download", error_msg))
+    return false;
+  if (trace && !trace->ffn_shared.empty() &&
+      !Check(
+          hipMemcpyAsync(trace->ffn_shared.data(),
+                         s_.shexp_up + static_cast<std::size_t>(tail_rows - 1) *
+                                           c.shared_expert_ff,
+                         trace->ffn_shared.size() * sizeof(float),
+                         hipMemcpyDeviceToHost, stream_),
+          "MTP shared gate download", error_msg))
     return false;
   if (trace && !copy_trace(s_.mtp_res + tail_last, trace->hidden))
     return false;

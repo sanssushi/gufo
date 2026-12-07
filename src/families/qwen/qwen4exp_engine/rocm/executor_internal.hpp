@@ -146,6 +146,7 @@ inline bool UnpaddedQ8(std::uint32_t k) {
          type != GgmlType::kF16 &&
          qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
   if (!Q8DenseType(type)) {
+    return false;
   switch (type) {
     case GgmlType::kQ6_K:
       return rows <= 3;
@@ -182,6 +183,7 @@ inline bool UnpaddedQ8(std::uint32_t k) {
     if (!QuantF16Rows(l.attn_qkv.type)) {
   } else if (!QuantF16Rows(l.attn_q.type) || !QuantF16Rows(l.attn_k.type) ||
              !QuantF16Rows(l.attn_v.type)) {
+    return false;
   return (l.indexer_k.empty() || HalfRows(l.indexer_k.type)) &&
          (l.indexer_q.empty() || HalfRows(l.indexer_q.type));
   return HalfRows(l.router.type) && QuantF16Rows(l.shexp_gate.type) &&

@@ -304,6 +304,7 @@ void ExpandQ8_0(const void* q8, float* out, std::size_t count,
 /// reduction does not depend on the batch shape.
 void NarrowBf16Weights(const void* x, void* out, std::size_t count,
                        hipStream_t stream);
+
 /// W8A8 route for wide batches over Q8_0 weights: activations quantized per
 /// 32-wide block into the tiled fragment layout (`Q8TiledBytes(batch, k)`
 /// bytes, padded to the GEMM's 128-token macro tile), then an int8 WMMA
@@ -336,6 +337,7 @@ bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
                        float* out, std::size_t batch, std::size_t m,
                        std::size_t k, hipStream_t stream,
                        std::size_t input_stride = 0);
+
 /// Q8_0 HC down projection [rank, hc_dim] ([320,10240] Flash-Next,
 /// [256,8192] Qwen4-35B-A3B), SiLU(x / 4), then F16 output. Matches the
 /// separate operators' rounding. Supports at least 96 tokens.
@@ -372,6 +374,7 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
 /// Exact Q8_0 HC up projection and F16-input mixer (hidden a multiple of
                       const YarnRope& yarn = {},
                       core::GgmlType type = core::GgmlType::kQ8_0);
+
 /// Mixed-type attention Q/K/V projections [12288,2560], [512,2560],
 /// [512,2560], each with its own quantization type: Q holds the interleaved
 /// query/gate rows, K and V carry the two KV heads under global projection
@@ -389,6 +392,7 @@ bool AttentionMixedF16Gemm(const void* q_weights, const void* k_weights,
                            const qwen::vision::DeviceRope* rope,
                            const YarnRope& yarn, core::GgmlType q_type,
                            core::GgmlType k_type, core::GgmlType v_type);
+
 /// Exact Q8_0 or BF16 HC up projection and F16-input mixer. Flash-Next uses
 /// the 2560-hidden, rank-320 geometry; Qwen4's Q8_0 shapes take the generic
 /// hidden/rank path. `up_type` is kQ8_0 or kBF16 (the GSQ mixes, staged as
@@ -527,6 +531,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
 /// rows hold `k` elements (whole quant blocks and a whole two-block K stage).
 /// This is the canonical format set of RoutedF16Gemm/RoutedGatedF16Gemm.
 bool RoutedF16Type(core::GgmlType type, std::size_t k);
+
 /// Paired gate/up GEMM with SwiGLU and F16 output. Uses the same routing
 /// layout as RoutedF16Gemm, with 128 token rows per tile. The two
 /// projections share one launch and never materialize the gate output;
@@ -547,6 +552,7 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
+
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
@@ -559,6 +565,16 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
                    const float* x, float* out_a, float* out_b,
                    std::uint32_t n_tokens, std::uint32_t m_a, std::uint32_t m_b,
                    std::uint32_t k, hipStream_t stream);
+
+/// Batched form of the 16-bit few-row long-K waves (the BF16 [320, 10240]
+/// hyper-connection down projection): every eight-row group of `n_tokens`
+/// runs in one grid, and a ragged final group stores only its live rows.
+/// Each row keeps the eight-row wave's arithmetic. Returns false when the
+/// shape is outside the wide class (BF16 weights, m <= 512, k >= 8192) or
+/// `n_tokens` fits one group; the caller then keeps its own decomposition.
+bool SmallGemmWideBatch(const void* w, WeightType type, const float* x,
+                        float* out, std::uint32_t n_tokens, std::uint32_t m,
+                        std::uint32_t k, hipStream_t stream);
 
 /// PLE gate: for every stream s, sc = dot(key_n[t][s], query_n[t][s]) /
 /// sqrt(hidden); gated[t][s][i] = value[t][i] * sigmoid(sgn(sc) *
@@ -590,6 +606,7 @@ inline void PleConv(const float* in, const float* w, float* history,
           history_scratch, out, snapshots, n_tokens, channels, kernel, dilation,
           stream);
 }
+
 /// res[t][c] += gated[t][c] + conv[t][c] over hc_dim channels.
 void PleInject(float* res, const float* gated, const float* conv,
                std::size_t count, hipStream_t stream);

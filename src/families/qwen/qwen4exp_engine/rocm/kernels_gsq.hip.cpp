@@ -1,3 +1,4 @@
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 // qwen4exp kernels: the GSQ-RCO MoE combine and BF16 weight narrowing.
 namespace gufo::models::qwen4exp::rocm {
