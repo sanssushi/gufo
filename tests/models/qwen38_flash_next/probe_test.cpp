@@ -87,6 +87,7 @@ void CheckExpertFormats() {
     }
   }
   Require(!Probe({{"blk.0.ffn_gate_exps.weight", GgmlType::kQ4_K},
+                  {"blk.47.ffn_down_exps.weight", GgmlType::kF16}}),
           "unsupported later expert missed after a supported expert");
 }
 

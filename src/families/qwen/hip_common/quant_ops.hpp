@@ -144,40 +144,61 @@ static_assert(sizeof(IQ3SBlock) == 110, "block_iq3_s must be 110 bytes");
 // uint8 qs[16];}, 18 bytes, QK=64). Two-bit codes, four per byte low-pair
 // first, mapping to -1..2 times d.
 constexpr std::size_t kQ2_0BlockSize = 64;
+
 struct Q20Block {
+  __half d;
+  std::uint8_t qs[16];
+};
 static_assert(sizeof(Q20Block) == 18, "block_q2_0 must be 18 bytes");
+
 // block_iq2_xxs layout ({half d; uint16 qs[32];}, 66 bytes, QK_K=256). Each
 // group of eight elements is one 8-bit index into the 256-entry grid plus
 // seven sign bits; the top 4 bits of the trailing word scale the sub-block.
 constexpr std::size_t kIQ2XXSBlockSize = 256;
+
 struct IQ2XXSBlock {
+  __half d;
   std::uint16_t qs[32];
+};
 static_assert(sizeof(IQ2XXSBlock) == 66, "block_iq2_xxs must be 66 bytes");
+
 // block_iq2_xs layout ({half d; uint16 qs[32]; uint8 scales[8];}, 74 bytes,
 // QK_K=256). Each 16-bit code carries a 9-bit index into the 512-entry grid
 // and a 7-bit sign index; scales holds two 4-bit sub-block scales per byte.
 constexpr std::size_t kIQ2XSBlockSize = 256;
+
 struct IQ2XSBlock {
+  __half d;
   std::uint16_t qs[32];
   std::uint8_t scales[8];
+};
 static_assert(sizeof(IQ2XSBlock) == 74, "block_iq2_xs must be 74 bytes");
+
 // block_iq2_s layout ({half d; uint8 qs[64]; uint8 qh[8]; uint8 scales[8];},
 // 82 bytes, QK_K=256). 8-bit grid low bytes in qs, two high grid bits and
 // per-group sign bytes alongside, two 4-bit sub-block scales per byte.
 constexpr std::size_t kIQ2SBlockSize = 256;
+
 struct IQ2SBlock {
+  __half d;
   std::uint8_t qs[64];
   std::uint8_t qh[8];
   std::uint8_t scales[8];
+};
 static_assert(sizeof(IQ2SBlock) == 82, "block_iq2_s must be 82 bytes");
+
 // block_iq3_xxs layout ({half d; uint8 qs[96];}, 98 bytes, QK_K=256). Each
 // group of eight elements indexes the 256-entry grid twice (four magnitudes
 // each); the trailing 32 bytes hold one 4-bit sub-block scale and seven sign
 // bits per group of eight.
 constexpr std::size_t kIQ3XXSBlockSize = 256;
+
 struct IQ3XXSBlock {
+  __half d;
   std::uint8_t qs[96];
+};
 static_assert(sizeof(IQ3XXSBlock) == 98, "block_iq3_xxs must be 98 bytes");
+
 // Non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS. Mirrors
 // quant::kValuesIq4Nl (kvalues_iq4nl in ggml-common.h).
 __device__ inline constexpr std::int8_t kDeviceValuesIq4Nl[16] = {
@@ -185,8 +206,17 @@ __device__ inline constexpr std::int8_t kDeviceValuesIq4Nl[16] = {
 
 // opt-r2-q8_0: type-aware quant block geometry helpers so RowDot can own the
 // per-type row stride (bytes per block and elements per block).
+struct Q50Block {
+  __half d;
+  std::uint8_t qh[4];
+  std::uint8_t qs[16];
+};
+static_assert(sizeof(Q50Block) == 22, "block_q5_0 must be 22 bytes");
+
 __device__ inline std::size_t QuantBlockBytes(core::GgmlType t) {
   switch (t) {
+    case core::GgmlType::kQ5_0:
+      return sizeof(Q50Block);
     case core::GgmlType::kQ8_0:
       return sizeof(Q8_0Block);
     case core::GgmlType::kQ8_K:
@@ -222,6 +252,8 @@ __device__ inline std::size_t QuantBlockBytes(core::GgmlType t) {
 
 __device__ inline std::size_t QuantBlockQK(core::GgmlType t) {
   switch (t) {
+    case core::GgmlType::kQ5_0:
+      return 32;
     case core::GgmlType::kQ8_0:
       return kQ8_0BlockSize;
     case core::GgmlType::kQ8_K:
@@ -549,6 +581,8 @@ __device__ inline constexpr std::uint64_t kDeviceIq2xxsGrid[256] = {
     0x2b2b080819190808, 0x2b2b08082b081919, 0x2b2b081908082b19,
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808,
     0x2b2b2b1908081908,
+};
+
 // 512-entry IQ2_XS grid, eight magnitudes per entry. Mirrors quant::kIq2xsGrid
 // (verbatim from ggml-common.h).
 __device__ inline constexpr std::uint64_t kDeviceIq2xsGrid[512] = {
@@ -723,6 +757,8 @@ __device__ inline constexpr std::uint64_t kDeviceIq2xsGrid[512] = {
     0x2b2b2b082b2b2b08, 0x2b2b2b1908081908, 0x2b2b2b192b081908,
     0x2b2b2b192b08192b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b082b2b2b,
     0x2b2b2b2b2b190819, 0x2b2b2b2b2b2b2b2b,
+};
+
 // 1024-entry IQ2_S grid, eight magnitudes per entry. Mirrors quant::kIq2sGrid
 // (verbatim from ggml-common.h).
 __device__ inline constexpr std::uint64_t kDeviceIq2sGrid[1024] = {
@@ -1068,6 +1104,8 @@ __device__ inline constexpr std::uint64_t kDeviceIq2sGrid[1024] = {
     0x2b2b2b2b08082b08, 0x2b2b2b2b08082b2b, 0x2b2b2b2b082b0808,
     0x2b2b2b2b082b082b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b2b082b08,
     0x2b2b2b2b2b2b2b2b,
+};
+
 // 256-entry IQ3_XXS grid, four magnitudes per word. Mirrors quant::kIq3xxsGrid
 // (verbatim from ggml-common.h).
 __device__ inline constexpr std::uint32_t kDeviceIq3xxsGrid[256] = {
@@ -1114,6 +1152,8 @@ __device__ inline constexpr std::uint32_t kDeviceIq3xxsGrid[256] = {
     0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14,
     0x3e1c0404, 0x3e1c0c2c, 0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c,
     0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+};
+
 // opt-q4kxl: unpack the sixteen 6-bit biased Q3_K scales from the packed
 // 12-byte array. Mirrors CPU UnpackQ3Scales in ggml_dequant.cpp.
 __device__ inline std::int8_t GetQ3KScale(std::size_t index,
@@ -1172,10 +1212,12 @@ __device__ inline std::uint32_t SignByteMask4(std::uint32_t nibble) noexcept {
   const std::uint32_t select = (nibble * 0x00204081U) & 0x01010101U;
   return __builtin_amdgcn_perm(0U, 0xFFFFFF00U, select);
 }
+
 /// The IQ2/IQ3 7-bit sign index as a sign byte: seven bits plus even parity.
 __device__ inline std::uint32_t SignsIq2xs(std::uint32_t index) noexcept {
   return index | ((__popc(index) & 1U) << 7U);
 }
+
 /// Applies a sign byte (bit j negates element j) to two groups of four
 /// magnitude bytes. Grid magnitudes are below 0x80, so SubBytes(0, ...) is
 /// the per-byte two's complement.
@@ -1186,12 +1228,14 @@ __device__ inline void ApplyGridSigns(std::uint32_t& lo, std::uint32_t& hi,
   lo ^= (lo ^ SubBytes(0U, lo)) & lo_mask;
   hi ^= (hi ^ SubBytes(0U, hi)) & hi_mask;
 }
+
 /// Expands four 2-bit Q2_0 codes to four bytes with the code in each byte's
 /// low bits (the pair-select from the Q2_0 vec dot).
 __device__ inline std::uint32_t ExpandQ2Codes4(std::uint32_t codes) noexcept {
   const std::uint32_t t = (codes | (codes << 12U)) & 0x000F000FU;
   return (t | (t << 6U)) & 0x03030303U;
 }
+
 // opt-q4kxl: one 16-element sub-block decoded into int8 codes plus an affine
 // pair, so that
 //
@@ -1239,6 +1283,21 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
                                         QuantSub16& out) noexcept {
   out.offset = 0.0F;
   switch (type) {
+    case core::GgmlType::kQ5_0: {
+      const auto& blk = static_cast<const Q50Block*>(row)[sub16 / 2];
+      const unsigned half = static_cast<unsigned>(sub16 % 2);
+      std::uint32_t high = 0;
+      __builtin_memcpy(&high, blk.qh, sizeof(high));
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int low = (blk.qs[j] >> (4 * half)) & 15;
+        const int code =
+            low | (static_cast<int>((high >> (j + 16 * half)) & 1U) << 4);
+        out.q[j] = static_cast<std::int8_t>(code - 16);
+      }
+      out.scale = __half2float(blk.d);
+      return;
+    }
     case core::GgmlType::kQ8_0: {
       const auto& blk = static_cast<const Q8_0Block*>(row)[sub16 / 2];
       const std::size_t base = (sub16 % 2) * 16;
@@ -1404,10 +1463,15 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
       const std::size_t base = (sub16 % 4) * 4;
       std::uint32_t codes = 0;
       __builtin_memcpy(&codes, blk.qs + base, sizeof(codes));
+#pragma unroll
       for (int i = 0; i < 4; ++i) {
         out.w[i] =
             SubBytes(ExpandQ2Codes4((codes >> (8 * i)) & 0xFFU), 0x01010101U);
+      }
+      out.scale = __half2float(blk.d);
       out.offset = 0.0F;
+      return;
+    }
     case core::GgmlType::kIQ2_XXS: {
       const auto& blk = static_cast<const IQ2XXSBlock*>(row)[sub16 / 16];
       const std::size_t sb32 = (sub16 % 16) / 2;
@@ -1417,6 +1481,7 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
       __builtin_memcpy(&signs_word, bytes + (sb32 * 8) + 4, sizeof(signs_word));
       const float db = __half2float(blk.d) *
                        (0.5F + static_cast<float>(signs_word >> 28)) * 0.25F;
+#pragma unroll
       for (int g = 0; g < 2; ++g) {
         const std::size_t l = l0 + static_cast<std::size_t>(g);
         const std::uint64_t grid = kDeviceIq2xxsGrid[bytes[(sb32 * 8) + l]];
@@ -1425,8 +1490,11 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
         ApplyGridSigns(lo, hi, SignsIq2xs((signs_word >> (7 * l)) & 127U));
         out.w[2 * g] = lo;
         out.w[2 * g + 1] = hi;
+      }
       out.scale = db;
       out.offset = 0.0F;
+      return;
+    }
     case core::GgmlType::kIQ2_XS: {
       const auto& blk = static_cast<const IQ2XSBlock*>(row)[sub16 / 16];
       const std::size_t sb32 = (sub16 % 16) / 2;
@@ -1435,6 +1503,7 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
                                             : (blk.scales[sb32] >> 4U);
       const float db =
           __half2float(blk.d) * (0.5F + static_cast<float>(nibble)) * 0.25F;
+#pragma unroll
       for (int g = 0; g < 2; ++g) {
         const std::size_t l = l0 + static_cast<std::size_t>(g);
         const std::uint16_t code = blk.qs[(sb32 * 4) + l];
@@ -1444,8 +1513,11 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
         ApplyGridSigns(lo, hi, SignsIq2xs(code >> 9U));
         out.w[2 * g] = lo;
         out.w[2 * g + 1] = hi;
+      }
       out.scale = db;
       out.offset = 0.0F;
+      return;
+    }
     case core::GgmlType::kIQ2_S: {
       const auto& blk = static_cast<const IQ2SBlock*>(row)[sub16 / 16];
       const std::size_t sb32 = (sub16 % 16) / 2;
@@ -1454,6 +1526,7 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
                                             : (blk.scales[sb32] >> 4U);
       const float db =
           __half2float(blk.d) * (0.5F + static_cast<float>(nibble)) * 0.25F;
+#pragma unroll
       for (int g = 0; g < 2; ++g) {
         const std::size_t l = l0 + static_cast<std::size_t>(g);
         const std::uint32_t grid_index =
@@ -1466,8 +1539,11 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
         ApplyGridSigns(lo, hi, blk.qs[32 + (sb32 * 4) + l]);
         out.w[2 * g] = lo;
         out.w[2 * g + 1] = hi;
+      }
       out.scale = db;
       out.offset = 0.0F;
+      return;
+    }
     case core::GgmlType::kIQ3_XXS: {
       const auto& blk = static_cast<const IQ3XXSBlock*>(row)[sub16 / 16];
       const std::size_t sb32 = (sub16 % 16) / 2;
@@ -1477,6 +1553,7 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
                        sizeof(signs_word));
       const float db = __half2float(blk.d) *
                        (0.5F + static_cast<float>(signs_word >> 28)) * 0.5F;
+#pragma unroll
       for (int g = 0; g < 2; ++g) {
         const std::size_t l = l0 + static_cast<std::size_t>(g);
         std::uint32_t lo = kDeviceIq3xxsGrid[blk.qs[(sb32 * 8) + (2 * l)]];
@@ -1484,8 +1561,11 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
         ApplyGridSigns(lo, hi, SignsIq2xs((signs_word >> (7 * l)) & 127U));
         out.w[2 * g] = lo;
         out.w[2 * g + 1] = hi;
+      }
       out.scale = db;
       out.offset = 0.0F;
+      return;
+    }
     default:
       break;
   }

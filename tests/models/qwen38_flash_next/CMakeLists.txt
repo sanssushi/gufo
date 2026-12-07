@@ -30,6 +30,13 @@ endfunction()
 add_qwen38_flash_next_test(probe gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(config gufo_qwen38_flash_next "cpu")
 add_qwen38_flash_next_test(weights gufo_qwen38_flash_next "cpu")
+
+if(Python3_EXECUTABLE)
+  add_test(NAME qwen38_flash_next.catalog COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/catalog_test.py $<TARGET_FILE:gufo>)
+  set_tests_properties(qwen38_flash_next.catalog PROPERTIES
+    LABELS "qwen38_flash_next;cpu;extensions" TIMEOUT 60)
+endif()
 # The MTP draft policy priced with this model's measured costs.
 add_qwen38_flash_next_test(mtp_sampling
   "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")

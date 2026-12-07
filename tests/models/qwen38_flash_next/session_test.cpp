@@ -407,7 +407,9 @@ void CheckUnalignedContinuationPasses(
     unaligned += position % ratio != 0;
     std::vector<std::size_t> ends;
     while (!second.prefill_complete()) {
-      position += second.Prefill(prompt.size()).consumed_tokens;
+      // Bound each step to the narrow pass so the continuation needs more
+      // than one: a wide pass (up to 14208 rows) may swallow the prompt.
+      position += second.Prefill(model->PrefillCapacity()).consumed_tokens;
       Require(position == prompt.size() || position % ratio == 0,
               "capacity-limited prefill step ended off the selection block: " +
                   std::to_string(position));
