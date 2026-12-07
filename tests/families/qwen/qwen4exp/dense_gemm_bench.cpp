@@ -315,6 +315,69 @@ int main(int argc, char** argv) try {
     CheckHip(hipFree(y), "hipFree");
   }
 
+  // HC mixer down [320,10240]: BF16 weights (the GSQ mixes keep the file's
+  // native type) against the same values as exact F16, with the plain F16
+  // norm rows and the padded wide rows. The four outputs must be identical;
+  // the times decide whether a load-time BF16->F16 conversion changes this
+  // route's cost.
+  {
+    constexpr std::size_t m = 320;
+    constexpr std::size_t k = 10240;
+    std::vector<std::uint16_t> bf16(m * k);
+    std::vector<__half> f16(m * k);
+    std::uint32_t seed = 61U;
+    for (std::size_t i = 0; i < bf16.size(); ++i) {
+      const float v =
+          static_cast<float>(static_cast<int>(Next(&seed) % 2001) - 1000) /
+          1000.0F;
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &v, 4);
+      bits = (bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16;
+      bf16[i] = static_cast<std::uint16_t>(bits);
+      const std::uint32_t back = bits << 16;
+      float exact = 0.0F;
+      std::memcpy(&exact, &back, 4);
+      f16[i] = __float2half_rn(exact);
+    }
+    auto* wb = Upload(bf16);
+    auto* wf = Upload(f16);
+    auto* x = Upload(Activations(tokens * k, 62U));
+    const std::size_t stride = k + 32;
+    const std::size_t padded_bytes = tokens * stride * sizeof(__half);
+    auto* padded = static_cast<__half*>(Zeros(padded_bytes));
+    CheckHip(hipMemcpy2D(padded, stride * sizeof(__half), x, k * sizeof(__half),
+                         k * sizeof(__half), tokens, hipMemcpyDeviceToDevice),
+             "padded activation");
+    auto* out = static_cast<__half*>(Zeros(tokens * m * sizeof(__half)));
+    const std::size_t out_bytes = tokens * m * sizeof(__half);
+    std::uint64_t reference = 0;
+    const auto time_case = [&](const char* name, const void* w,
+                               q::WeightType type, const __half* in,
+                               std::size_t in_stride) {
+      const double ms = MedianMs(
+          [&] {
+            if (!q::HcDownF16SiluGemm(w, in, out, tokens, m, k, nullptr, type,
+                                      in_stride, 0.25F))
+              throw std::runtime_error(name);
+          },
+          reps);
+      const std::uint64_t hash = Hash(out, out_bytes);
+      if (reference == 0)
+        reference = hash;
+      else if (hash != reference)
+        throw std::runtime_error(std::string(name) + " changed output");
+      report(name, ms, 2.0 * tokens * m * k, hash);
+    };
+    time_case("hcdown-bf16", wb, q::WeightType::kBF16, x, 0);
+    time_case("hcdown-bf16-pad", wb, q::WeightType::kBF16, padded, stride);
+    time_case("hcdown-f16", wf, q::WeightType::kF16, x, 0);
+    time_case("hcdown-f16-pad", wf, q::WeightType::kF16, padded, stride);
+    for (void* p :
+         {static_cast<void*>(wb), static_cast<void*>(wf), static_cast<void*>(x),
+          static_cast<void*>(padded), static_cast<void*>(out)})
+      CheckHip(hipFree(p), "hipFree");
+  }
+
   // Shared-expert down projection: [tokens][640] -> [tokens][2560].
   {
     constexpr std::size_t m = 2560;
