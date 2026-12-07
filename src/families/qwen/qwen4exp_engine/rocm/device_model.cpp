@@ -334,9 +334,13 @@ struct Uploader {
       FailAllocation(t.name, size + kTailMargin);
       return d;
     }
-    if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16) {
+    // F16 activation rows are staged for the unquantized weights and the
+    // K-quant F16-tile dense route, so all of their K ranges size the buffer.
+    if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16 ||
+        (KQuantWmmaType(t.type) && t.experts == 1)) {
       max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
     }
+    // The Q8_0 dense route stages its activations in the tiled Q8 scratch.
     if (t.type == core::GgmlType::kQ8_0 && t.experts == 1) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
@@ -859,11 +863,15 @@ struct Uploader {
   /// Uploads matrices of one type stacked along rows; every input shares
   /// `cols`. An F32 stack (router logits, GDN alpha/beta) is narrowed to
   /// F16, which the wide-batch GEMM tier runs at speed; a BF16 stack
-  /// (GSQ-RCO stores those projections as BF16) rounds to F16 the same way,
-  /// exact for every in-range BF16 value, so both take the GEMM tier route
-  /// over its dequantized values. A Q8_0 stack merges projections of one
-  /// input into a single decode GEMV, unless `expand_q8` asks for the F32
-  /// stack's F16 route.
+  /// (GSQ-RCO stores those projections as BF16) rounds to F16 the same
+  /// way, exact for every in-range BF16 value, so both take the GEMM tier
+  /// whose per-row K reduction does not depend on the batch shape. A
+  /// quantized stack (Q8_0, or the GSQ-RCO dense formats, which store
+  /// attention and SSM tensors per tensor so only same-type groups stack)
+  /// merges projections of one input into one GEMM; the executor's dense
+  /// set gates the formats it can dispatch. A Q8_0 stack can instead ask
+  /// (`expand_q8`) for the F32 stack's F16 route over its dequantized
+  /// values.
   DeviceTensor Stack(std::initializer_list<const TensorRef*> parts,
                      bool expand_q8 = false) {
     DeviceTensor d;
@@ -873,29 +881,20 @@ struct Uploader {
     std::size_t rows = 0;
     std::size_t size = 0;
     const core::GgmlType type = (*parts.begin())->type;
-    const bool widen = type == core::GgmlType::kBF16;
-    // A Q5_K or Q6_K stack (the draft block's query, key and value rows) is
-    // re-encoded as one Q8_0 tensor, which is what each part takes on its own.
-    // Stacking them lets the draft block keep the fused projection and its
-    // cache-only catch-up.
-    const bool k_stack =
-        type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K;
+    const bool quantized =
+        qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
     for (const TensorRef* t : parts) {
       if (RejectFormat(*t))
         return d;
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
-          (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           !k_stack && !widen) ||
-          (k_stack && t->experts != 1)) {
+          (type != core::GgmlType::kF32 && type != core::GgmlType::kBF16 &&
+           !quantized)) {
         Fail(
-            "stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K/Q6_K "
-            "tensors of one shape");
+            "stacked upload needs F32, BF16 or quantized tensors of one shape");
         return d;
       }
       rows += t->rows;
-      size += widen     ? t->rows * t->cols * sizeof(float)
-              : k_stack ? t->rows * (t->cols / 32) * 34
-                        : t->SizeBytes();
+      size += t->SizeBytes();
     }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
@@ -907,33 +906,6 @@ struct Uploader {
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       for (const TensorRef* t : parts) {
-        if (k_stack) {
-          std::vector<std::uint8_t> host(t->rows * (t->cols / 32) * 34);
-          EncodeRowsAsQ8(*t, host.data());
-          ReleaseTensorPages(*t);
-          if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset, host.data(),
-                        host.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            Fail("upload failed for " + std::string(t->name));
-            return d;
-          }
-          offset += host.size();
-          continue;
-        }
-        if (widen) {
-          const std::size_t count = t->rows * t->cols;
-          std::vector<float> host(count);
-          WidenBF16(static_cast<const std::uint16_t*>(t->data), host.data(),
-                    count);
-          ReleaseTensorPages(*t);
-          if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset, host.data(),
-                        count * sizeof(float),
-                        hipMemcpyHostToDevice) != hipSuccess) {
-            Fail("upload failed for " + std::string(t->name));
-            return d;
-          }
-          offset += count * sizeof(float);
-          continue;
-        }
         if (!Source(*t, t->SizeBytes(),
                     static_cast<std::uint8_t*>(ptr) + offset)) {
           Fail("upload failed for " + std::string(t->name));
@@ -943,25 +915,32 @@ struct Uploader {
       }
     }
     return FinishStack(ptr, size, type,
-                       (type == core::GgmlType::kQ8_0 && !expand_q8) || k_stack,
+                       quantized &&
+                           !(type == core::GgmlType::kQ8_0 && expand_q8),
                        (*parts.begin())->cols, rows);
   }
 
   /// The tail of a stack whose `rows` rows of `cols` were copied to `ptr`
-  /// (`size` bytes of `type`): kept as Q8_0 when `keep_q8`, else narrowed to
+  /// (`size` bytes of `type`): kept as `type` when `keep`, else narrowed to
   /// F16 once the disk pipeline drains (Q8_0 rows expanded to F32 first).
   DeviceTensor FinishStack(void* ptr, std::size_t size, core::GgmlType type,
-                           bool keep_q8, std::size_t cols, std::size_t rows) {
+                           bool keep, std::size_t cols, std::size_t rows) {
     DeviceTensor d;
-    if (keep_q8) {
-      max_q8_cols = std::max<std::size_t>(max_q8_cols, cols);
+    if (keep) {
+      if (type == core::GgmlType::kQ8_0) {
+        max_q8_cols = std::max<std::size_t>(max_q8_cols, cols);
+      } else if (KQuantWmmaType(type)) {
+        // The K-quant stacks run the dense F16-tile WMMA GEMM, whose F16
+        // activation rows this column count must size.
+        max_half_cols = std::max<std::size_t>(max_half_cols, cols);
+      }
       if (Measuring()) {
         return d;
       }
       (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
                            kTailMargin, nullptr);
       d.data = ptr;
-      d.type = core::GgmlType::kQ8_0;
+      d.type = type;
       d.cols = static_cast<std::uint32_t>(cols);
       d.rows = static_cast<std::uint32_t>(rows);
       return d;
@@ -1426,14 +1405,17 @@ struct Uploader {
       d.inject = CopyF32(m.inject);
       return d;
     }
+    const auto geometry = config->MatchGeometry();
+    const bool keep_stored = geometry && !HcMixTakesC12(*geometry);
     // The fast mixer paths read Q8_0: the single-launch decode mixer
     // (FusedMixer) and the wide prefill route (W8A8 down, fused HC
-    // projection). Q5_K / Q6_K (the model file's MTP block) and BF16 are
-    // re-encoded to it; otherwise they would run as separate kernels.
+    // projection). On Qwen4 geometries Q5_K / Q6_K (the model file's MTP
+    // block) and BF16 (where KeepsMixer does not apply) are re-encoded to it.
+    // GSQ-RCO's BF16 mixers stay in the stored format for the BF16 HC routes.
     const auto dense = [&](const TensorRef& t) {
-      return t.type == core::GgmlType::kQ5_K ||
-                     t.type == core::GgmlType::kQ6_K ||
-                     t.type == core::GgmlType::kBF16
+      return !keep_stored && (t.type == core::GgmlType::kQ5_K ||
+                              t.type == core::GgmlType::kQ6_K ||
+                              t.type == core::GgmlType::kBF16)
                  ? CopyAsQ8_0(t, /*bf16=*/true)
                  : Copy(t);
     };
@@ -1441,6 +1423,7 @@ struct Uploader {
     d.up = dense(m.up);
     d.inject = CopyF32(m.inject);
     return d;
+  }
   }
 
   /// BF16 projections HalfProjection uploads: plain tensors of one width.
@@ -1474,19 +1457,17 @@ struct Uploader {
     d.mixer_split = split;
     d.hc_attn = Mixer(l.hc_attn, !draft && KeepsMixer(l.hc_attn, l));
     d.hc_ffn = Mixer(l.hc_ffn, !draft && KeepsMixer(l.hc_ffn, l));
-    // Projections of one input are stacked into one Q8_0 GEMV where the
-    // quantization allows; otherwise they stay separate. Q5_K / Q6_K parts
-    // (the draft block) are re-encoded as one Q8_0 stack.
+    // Projections of one input are stacked into one GEMM where the
+    // quantization allows: Q8_0 (the unsloth control) and the GSQ-RCO dense
+    // formats, which store attention and SSM projections per tensor, so
+    // only same-type groups stack. Others stay separate.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
       const core::GgmlType type = (*parts.begin())->type;
-      const bool k_quant =
-          type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K;
-      if (type != core::GgmlType::kQ8_0 && !k_quant) {
-        return false;
-      }
+      const bool quantized =
+          qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
       for (const TensorRef* t : parts) {
         if (t->empty() || t->format_state != nullptr || t->type != type ||
-            t->cols != (*parts.begin())->cols || (k_quant && t->experts != 1)) {
+            t->cols != (*parts.begin())->cols || !quantized) {
           return false;
         }
       }
@@ -1535,7 +1516,7 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Widened(l.ple_conv1d);
+    d.ple_conv1d = Copy(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
     constexpr qx::UploadHint kShared{.beside_routed_experts = true};
     if (split) {

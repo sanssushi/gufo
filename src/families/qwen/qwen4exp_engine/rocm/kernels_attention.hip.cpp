@@ -1997,6 +1997,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                                   out, n_tokens, start_pos, stream, last_only);
   }
   return true;
+  };
 }
 
 bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,
