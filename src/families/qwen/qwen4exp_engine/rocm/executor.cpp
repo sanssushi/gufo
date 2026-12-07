@@ -1411,8 +1411,8 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
-  // Only shared experts whose launches take stream_ (or a 12.25-bit copy)
-  // overlap decode (see Moe).
+  // Only quantized shared-expert sets and 12.25-bit copies overlap decode
+  // (see Moe).
   if (std::none_of(layers.begin(), layers.end(),
                    [this](const DeviceLayer& l) {
                      return SharedExpertOnSideStream(l) ||
