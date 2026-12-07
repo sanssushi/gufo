@@ -1115,13 +1115,18 @@ Decode.
   16-bit GEMV (629 MB at 84 GB/s, against the control's Q8_0 320 MB at
   182 GB/s). Its two-rows-per-wave form reaches 116 GB/s with a cold cache;
   the faster double-tile variant is not worth the extra code.
-- Deep MTP verification: target verification cycles above eight rows run
-  eagerly, so the BF16 hyper-connection chain there issues separate combine,
-  down, SiLU, up and mix-epilogue kernels. At depth 32768 the Q4 and IQ3_S
-  deep generations match within 0.5% in GPU kernel time, while IQ3_S issues
-  about 60% more dispatches and its wall time is about 6% higher.
-  Generations of 32 and 64 tokens show no gap; the gap appears at 128
-  tokens. Cycles at widths up to eight rows are graph-captured.
+- Deep MTP verification: verification chains of up to eight rows take the
+  single-session mixer; longer chains (the copied-32K trajectory uses 8, 16
+  and 32 rows) take the batch mixer, which runs the combine, BF16 down,
+  SiLU, BF16 up and mix epilogue as separate kernels at every width. Those
+  launches are hidden behind the GPU work: a graph replay of the same chain
+  is within 0.6% of eager submission at 1-32 rows. The chain is bound by the
+  BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
+  2-32 rows (117 GB/s at one token) while the same bytes run at
+  150-190 GB/s in the up projection. At depth 32768 the IQ3_S deep MTP
+  decode gap tracks the routed down projection: IQ4_NL reads each expert's
+  K=640 weights once per two-token wave and measures about twice the
+  IQ3_XXS Q2_0 down, which uses four-token waves.
 
 ### Prefill
 
@@ -1216,6 +1221,15 @@ Decode.
   prefill (1.8%) and 0.54 GiB, but it is incompatible with the pinned BF16
   hyper-connection bytes and the exactness contract. The exact BF16 F16 path
   stays.
+- A fused BF16 hyper-connection mixer for decode and verification widths has
+  no throughput to recover: the separate chain's launches are hidden behind
+  the GPU work and a graph replay of the exact chain measures within 0.6%
+  of eager submission at 1-32 rows. The chain is bound by the BF16 down
+  projection (74-88 GB/s at 2-32 rows, 117 GB/s at one token) and the up
+  projection (150-190 GB/s for the same bytes); the combine, SiLU and mix
+  epilogue cost about 28 µs of the 161 µs per 32-row mixer, so fusion would
+  only remove under 2% of the chain while touching the pinned combine and
+  epilogue arithmetic. The separate chain stays.
 - Expert-ordered quantization and scatter for the routed IQ4_NL down
   projection (39 of 48 iq3-s layers) measures a 2.5% shorter down stage (186.4
   to 181.7 ms over the 32K verification) and no whole-request gain
