@@ -1038,10 +1038,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   Scratch& s = e->s_;
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
-  // a Q8_0 down projection, or packed BF16 ones, which read the F16 norm.
+  // a Q8_0 or BF16 down projection (the GSQ mixes) or packed BF16 ones,
+  // which read the F16 norm.
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    (model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0 ||
+                    model.layers()[0].hc_ffn.down.type == GgmlType::kBF16 ||
                     model.layers()[0].hc_ffn.down.packed());
   e->narrow_s_ = s;
   e->scratch_rows_ = e->narrow_batch_;

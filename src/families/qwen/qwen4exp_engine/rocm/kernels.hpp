@@ -147,8 +147,9 @@ void RmsNormRows(const float* x, const float* gamma, float* out,
                  float eps, hipStream_t stream);
 
 /// Hyper-connection mix epilogue: mixed[t][i] = mean_s xn[t][s][i] *
-/// sigmoid(gate[t][s][i]); with `inject_w` ([streams][hc_dim] f32) also
-/// inject[t][s] = dot(inject_w[s], xn[t]).
+/// sigmoid(gate[t][s][i]); with `inject_w` ([streams][hc_dim]) also
+/// inject[t][s] = dot(inject_w[s], xn[t]). `inject_type` is the inject
+/// weight encoding: kF32 or kBF16 (the GSQ mixes).
 /// Partial sums per inject logit the fused epilogue emits; `inject` holds
 /// n_tokens * streams * HcInjectParts(hidden) floats.
 std::uint32_t HcInjectParts(std::uint32_t hidden);
@@ -156,23 +157,25 @@ std::uint32_t HcInjectPartsVec4(std::uint32_t hidden);
 /// A non-null `mixed_q8` (hidden % 32 == 0) also receives mixed as the
 /// small-batch projections' Q8_1 rows, byte-identical to
 /// qwen4exp_mmq_quantize_q8_1.
-void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
+void HcMixEpilogue(const float* xn, const float* gate, const void* inject_w,
                    float* mixed, float* inject, std::uint32_t n_tokens,
                    std::uint32_t hidden, std::uint32_t streams,
-                   hipStream_t stream, void* mixed_q8 = nullptr);
+                   hipStream_t stream, void* mixed_q8 = nullptr,
+                   WeightType inject_type = WeightType::kF32);
 /// Four adjacent hidden lanes per thread. The model's four-stream geometry
 /// emits HcInjectPartsVec4(hidden) partial sums per inject logit.
-void HcMixEpilogueVec4(const float* xn, const float* gate,
-                       const float* inject_w, float* mixed, float* inject,
-                       std::uint32_t n_tokens, std::uint32_t hidden,
-                       std::uint32_t streams, hipStream_t stream);
+void HcMixEpilogueVec4(const float* xn, const float* gate, const void* inject_w,
+                       float* mixed, float* inject, std::uint32_t n_tokens,
+                       std::uint32_t hidden, std::uint32_t streams,
+                       hipStream_t stream,
+                       WeightType inject_type = WeightType::kF32);
 /// The vec4 epilogue over an F16 `xn` (the F16 mixer input route); the
 /// four-stream geometry is the caller's contract. Non-null `mixed_half` /
 /// `mixed_q8` also receive the mixed rows as F16 and in the W8A8 tiled Q8
 /// layout (K = hidden). `half_stride` halves separate mixed_half's rows (0:
 /// hidden).
 void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
-                          const float* inject_w, float* mixed,
+                          const void* inject_w, float* mixed,
                           __half* mixed_half, void* mixed_q8, float* inject,
                           std::uint32_t n_tokens, std::uint32_t hidden,
                           hipStream_t stream, std::size_t half_stride = 0,
@@ -413,7 +416,7 @@ bool HcDownF16Gemm(DenseWeights weights_format, const void* w, const __half* xn,
 /// must not overlap mixed_half, whose rows are `half_stride` halves apart (0:
 /// hidden); side outputs are optional.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
-                  const float* inject_w, float* mixed, __half* mixed_half,
+                  const void* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
                   std::size_t half_stride = 0, std::size_t xn_pad = 0);
