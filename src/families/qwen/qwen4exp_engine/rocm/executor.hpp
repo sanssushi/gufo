@@ -1112,8 +1112,11 @@ private:
   void DropReadyQ8() const;
   bool Dense(const DeviceTensor& w, const Q8Input& q, float* out,
              std::string* error_msg) const;
+  bool IsCopiedQ4DraftHead(const DeviceTensor& w) const;
+  static constexpr std::uint32_t kDecodeGemvMaxRows = 2048;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
-             std::uint32_t n_tokens, std::string* error_msg) const;
+             std::uint32_t n_tokens, std::string* error_msg,
+             bool upstream_bf16 = false) const;
   /// Drafts also call Dense with the output weight while pass_lora_ is set.
   /// Only the target projects through this entry point.
   bool TargetHead(std::uint32_t rows, bool packed, std::string* error,
@@ -1948,7 +1951,6 @@ private:
     float* mtp_res;
     ArgmaxCandidate* mtp_argmax;
     /// Expert IDs (all zero) of the Q4_K draft head's rows.
-    std::int32_t* draft_head_ids;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
   };

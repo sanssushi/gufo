@@ -860,7 +860,6 @@ bool Executor::TakeBuffers(hip::BufferSink& sink) {
     // Proposal reduction partials and packed verification winners reuse it.
     s.mtp_argmax =
         sink.Take<ArgmaxCandidate>(std::max(kArgmaxParts, kDecodeBatchRows));
-    s.draft_head_ids = sink.Take<std::int32_t>(kDraftHeadRows);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         options_.max_speculative * kArgmaxParts *
@@ -2392,4 +2391,9 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
   return true;
 }
 
+bool Executor::IsCopiedQ4DraftHead(const DeviceTensor& w) const {
+  return w.type == GgmlType::kQ4_K && w.data != nullptr &&
+         w.data == model_->draft_output().data &&
+         w.data != model_->draft_source().data;
+}
 }  // namespace gufo::models::qwen4exp::rocm

@@ -850,6 +850,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           const char* role) const {
   RecordBatchCall(role, w.type, rows, w.rows, w.cols);
   if (rows <= kDecodeRows || w.format_state != nullptr ||
+      IsCopiedQ4DraftHead(w) ||
       (&w == &model_->output() &&
        (!model_->output_q6k().empty() || !model_->output_bf16().empty())))
     return Dense(w, x, out, rows, error);

@@ -1,7 +1,10 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+
 // qwen4exp kernels: the GSQ-RCO MoE combine and BF16 weight narrowing.
+
 namespace gufo::models::qwen4exp::rocm {
+
 std::size_t RoutedF16BlockElems(WeightType type) {
   switch (type) {
     case WeightType::kQ4_K:
@@ -21,10 +24,15 @@ std::size_t RoutedF16BlockElems(WeightType type) {
       return 64;
     default:
       return 0;
+  }
+}
+
 bool RoutedF16Type(core::GgmlType type, std::size_t k) {
   const std::size_t block_elems =
       RoutedF16BlockElems(static_cast<WeightType>(type));
   return block_elems != 0 && k != 0 && k % block_elems == 0;
+}
+
 bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
                      const float* shared_out, const float* gate,
                      std::uint32_t gate_stride, std::uint32_t used,
@@ -37,10 +45,14 @@ bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
       res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
       inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
       nullptr, nullptr, nullptr, nullptr, WeightType::kF32, norm_stride);
+}
+
 void NarrowBf16Weights(const void* x, void* out, std::size_t count,
                        hipStream_t stream) {
   hipLaunchKernelGGL((NarrowKernel<__half, hip_bfloat16>), dim3(Blocks(count)),
                      dim3(kThreads), 0, stream,
                      static_cast<const hip_bfloat16*>(x),
                      static_cast<__half*>(out), count);
+}
+
 }  // namespace gufo::models::qwen4exp::rocm

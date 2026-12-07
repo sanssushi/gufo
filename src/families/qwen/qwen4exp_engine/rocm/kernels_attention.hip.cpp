@@ -873,6 +873,11 @@ constexpr std::uint32_t kWmmaPassWords = 256 * 8;
 
 constexpr std::uint32_t kWmmaBlockBits = 28;
 
+struct WmmaHalfOutput {
+  __half* data;
+  std::uint32_t stride;
+};
+
 /// Two row layouts share the kernel. The dense window packs 16 queries x 2
 /// heads (a row block is 16 queries of one head, grid.y over head pairs).
 /// The sparse window packs four queries x twelve heads into three row
@@ -881,13 +886,14 @@ constexpr std::uint32_t kWmmaBlockBits = 28;
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
+         std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads,
+         typename... Output>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
-    std::uint32_t first_query_group = 0) {
+    std::uint32_t first_query_group, Output... output) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -914,7 +920,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr auto vt_row = [](std::uint32_t dim) {
     return (dim * kKeys) + ((dim / 4) * 8);
   };
-  static_assert(2 * kSTiles <= 8, "two waves per S tile");
+  static_assert((kPackHeads ? (kSTiles == 2 || kSTiles == 3) : kSTiles == 2),
+                "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeyBlocks == 1, "one key fragment per tile");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
@@ -1694,7 +1701,16 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         if (gate != nullptr) {
           value *= SigmoidF(gate[offset]);
         }
-        out[offset] = value;
+        if constexpr (sizeof...(Output) != 0) {
+          const WmmaHalfOutput half{output...};
+          const std::size_t half_offset =
+              (static_cast<std::size_t>(row_query(rb, row)) * half.stride) +
+              (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
+              (dim_tile * 16) + sub;
+          half.data[half_offset] = __float2half_rn(value);
+        } else {
+          out[offset] = value;
+        }
       }
     }
   }
@@ -1930,46 +1946,15 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
   return (std::uint32_t{1} << kWmmaBlockBits) * kWmmaRatio;
 }
 
-template<std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
-static void LaunchWmmaCausalAttention(
+template<std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads,
+         typename... Output>
+static bool LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
     const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
     float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
-    hipStream_t stream, bool last_only) {
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t ratio, hipStream_t stream, bool last_only, Output... output) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
-    const std::uint32_t first_group =
-        last_only ? (n_tokens - 1) / kPackedQueries : 0;
-    const dim3 grid(
-        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kKvHeads);
-    hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
-                                                  true, kQueryHeads, kKvHeads>),
-                       grid, dim3(kThreads), 0, stream, q, gate, k_cache,
-                       v_cache, mask, mask_words, out, start_pos, n_tokens,
-                       first_group);
-    return;
-  }
-  const std::uint32_t first_group =
-      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
-  const dim3 grid(
-      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kKvHeads * (kGqa / kWmmaHeads));
-  hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
-                                                false, kQueryHeads, kKvHeads>),
-                     grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache,
-                     mask, mask_words, out, start_pos, n_tokens, first_group);
-}
-
-bool WmmaCausalAttention(const float* q, const float* gate,
-                         const __half* k_cache, const __half* v_cache,
-                         const std::uint32_t* mask, std::uint32_t mask_words,
-                         float* out, std::uint32_t n_tokens,
-                         std::uint32_t start_pos, std::uint32_t heads,
-                         std::uint32_t kv_heads, std::uint32_t d,
-                         std::uint32_t ratio, hipStream_t stream,
-                         bool last_only) {
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
     return false;
@@ -1985,18 +1970,76 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         live_words > mask_words)
       return false;
   }
-  if (kv_heads == 1) {
-    LaunchWmmaCausalAttention<24, 1>(q, gate, k_cache, v_cache, mask,
-                                     mask_words, out, n_tokens, start_pos,
-                                     stream, last_only);
-  } else if (heads == 24) {
-    LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
-                                  out, n_tokens, start_pos, stream, last_only);
-  } else {
-    LaunchWmmaCausalAttention<16>(q, gate, k_cache, v_cache, mask, mask_words,
-                                  out, n_tokens, start_pos, stream, last_only);
+  if (mask != nullptr) {
+    constexpr std::uint32_t kPackedQueries = 4;
+    const std::uint32_t first_group =
+        last_only ? (n_tokens - 1) / kPackedQueries : 0;
+    const dim3 grid(
+        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+        kKvHeads);
+    hipLaunchKernelGGL(
+        (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, kQueryHeads,
+                                   kKvHeads, Output...>),
+        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+        mask_words, out, start_pos, n_tokens, first_group, output...);
+    return true;
   }
+  const std::uint32_t first_group =
+      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
+  const dim3 grid(
+      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+      kKvHeads * (kGqa / kWmmaHeads));
+  hipLaunchKernelGGL(
+      (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, kQueryHeads,
+                                 kKvHeads, Output...>),
+      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+      mask_words, out, start_pos, n_tokens, first_group, output...);
   return true;
+}
+
+bool WmmaCausalAttention(const float* q, const float* gate,
+                         const __half* k_cache, const __half* v_cache,
+                         const std::uint32_t* mask, std::uint32_t mask_words,
+                         float* out, std::uint32_t n_tokens,
+                         std::uint32_t start_pos, std::uint32_t heads,
+                         std::uint32_t kv_heads, std::uint32_t d,
+                         std::uint32_t ratio, hipStream_t stream,
+                         bool last_only, __half* out_half,
+                         std::uint32_t out_stride) {
+  const std::uint32_t attn_width = heads * kWmmaHeadDim;
+  if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
+      n_tokens == 0) {
+    return false;
+  }
+  if (mask != nullptr) {
+    // The kernel reads the union mask over the LIVE visible extent;
+    // mask_words is only the row stride and may be wider (the session
+    // capacity), never narrower.
+    const std::uint64_t live_blocks =
+        (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
+    const std::uint64_t live_words = (live_blocks + 31) / 32;
+    if (live_blocks > (std::uint64_t{1} << kWmmaMemberShift) ||
+        live_words > mask_words)
+      return false;
+  }
+  if (out_half != nullptr &&
+      (last_only || out_stride < attn_width || out_stride % 8 != 0))
+    return false;
+  const auto launch = [&]<std::uint32_t kHeads, std::uint32_t kKvHeads>() -> bool {
+    if (out_half == nullptr) {
+      return LaunchWmmaCausalAttention<kHeads, kKvHeads>(
+          q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens, start_pos,
+          heads, kv_heads, d, ratio, stream, last_only);
+    }
+    return LaunchWmmaCausalAttention<kHeads, kKvHeads>(
+        q, gate, k_cache, v_cache, mask, mask_words, nullptr, n_tokens,
+        start_pos, heads, kv_heads, d, ratio, stream, false,
+        WmmaHalfOutput{out_half, out_stride});
+  };
+  if (kv_heads == 1)
+    return launch.template operator()<24, 1>();
+  return heads == 24 ? launch.template operator()<24, 2>()
+                     : launch.template operator()<16, 2>();
 }
 
 bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,

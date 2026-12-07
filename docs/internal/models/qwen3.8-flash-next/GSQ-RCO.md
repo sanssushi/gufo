@@ -7,8 +7,7 @@ the loader rules, the GPU paths, the exactness contracts those paths
 preserve, how the result is verified, its measured performance, and the
 files involved.
 
-The support is fork-only. `feat/gsq-rco` is a long-lived series of patches
-rebased onto upstream `main`.
+GSQ-RCO support is specific to this fork.
 
 ## Summary
 
@@ -30,16 +29,19 @@ standalone QKV projection; the gate keeps its own projection type. Same-type
 attention QKV stacks run the head normalization, RoPE and KV stores in the
 projection epilogue for the Q8_0 and K-quant/IQ formats; the executor
 dispatches that fused pass on the quantized stack instead of a separate
-projection and preparation pass. Mixed-type attention layers run the same
-epilogue separately for the query/gate, key and value matrices, each in its
-own quantization type: the query/gate matrix carries projection heads 0-47,
-and the key and value matrices carry heads 48-49 and 50-51. The GDN
+projection and preparation pass. The packed projection derives its head
+from the tile row without reading a head offset. Mixed-type attention
+layers run the same epilogue separately for the query/gate, key and value
+matrices, each in its own quantization type: the query/gate matrix carries
+projection heads 0-47, and the key and value matrices carry heads 48-49 and
+50-51. The GDN
 output epilogue writes F16 rows with a padded pitch for the wide quantized
 SSM output projection. The wide WMMA causal-attention kernel writes its
 gated F16 result directly at a 32-half row pitch for the Q4_K, Q5_K and
 Q6_K attention-output projections; the executor dispatches those
 projections on the half rows instead of the F32 context and a separate
-narrow pass. Shorter, other-format and last-tile calls keep the F32 route.
+narrow pass. Shorter, other-format and last-tile calls use a separate F32
+kernel specialization with a contiguous store and no output-pitch argument.
 The shared-expert SwiGLU writes its F16 rows directly for the quantized dense
 projections.
 Decode dense projections share one Q8_1 activation row set across the
@@ -63,9 +65,11 @@ down projection at wide prefill uses a 128-row x 128-token tile and
 reads F16 norm rows with a 32-half pad that the previous
 combine writes directly; the fused up epilogue reads the same pitch. The
 BF16 hyper-connection up projection at decode uses a 256-row x 16-token
-tile; the wide fused mixer keeps its 128-row tile. The BF16 PLE, indexer
-and non-fused mixer-up projections take the 128-row × 128-token tile at
-512 or more tokens and the 64-row tile below.
+tile; the wide fused mixer keeps its 128-row tile. BF16 PLE, K-quant/IQ
+attention's BF16 indexer, and non-fused BF16 mixer-up projections take
+the 128-row × 128-token tile at 512 or more tokens and the 64-row tile
+below. Packed Q8_0 attention uses BF16 activation BLAS for its
+matrix-width indexer projections outside the batched key path.
 Routed Q2_0 down projections use four weight rows per wave for multi-row
 decode and verification batches. The wide mixers omit their F32 mixed row in
 layers whose consumers read only the producer-written F16 rows: the GSQ
@@ -178,15 +182,16 @@ Facts that shape the implementation:
 
 `device_model.cpp`:
 
-- `Stack` accepts BF16 stacked weights; the router and GDN alpha/beta
-  weights run through the generic BF16 BLAS path in their stored layout.
+- `Stack` narrows F32 or BF16 router and GDN alpha/beta stacks to F16
+  for the projection kernels. The indexer keeps its stored BF16 weights.
 - The Q6_K type check allows the LM head (Q6_K head kernels exist) and
   deliberately rejects Q6_K `token_embd` and routed experts: no supported
   mix stores Q6_K there, and the expert paths are untested. Keep this check
   strict.
 - `ple_conv1d` is F16 in GSQ. Both consumers read it according to its
-  encoding; reading it as `float*` would use half the bytes, read out of
-  bounds and produce NaN logits.
+  encoding. The GPU dispatch selects the weight type before launch: F32
+  taps load directly, and F16 taps widen to F32 before accumulation. Both
+  kernels use the same causal history and tap order.
 - Weight uploads include a zeroed `kTailMargin` tail. The wide MMQ path
   reads whole 256-element k-iterations past the end of short rows; an
   uninitialized tail can poison the accumulator (0 × inf) and make
@@ -272,6 +277,9 @@ vendored code is re-imported (see "Vendored-code obligations").
   `qfn_mmq_routed_tile_cols_for_counts`; `kPanel 32` is the measured
   optimum. A smaller width costs more than a larger one, because each column
   tile streams and re-decodes a full slice of a weight row.
+- Short Q4_K and Q5_K routed F16 tiles unpack the scale and minimum fields
+  directly from the three fixed GGUF header words. The 128-row paired
+  gate/up tiles use the register-resident decoder for those formats.
 - For the low-bit expert formats, the main prefill path is the F16-tile WMMA
   route. `RoutedF16GEMMKernel` uses `kLowBit` sub-block staging to dequantize
   rows of the nine low-bit expert formats into F16 tiles with the shared
@@ -324,7 +332,7 @@ vendored code is re-imported (see "Vendored-code obligations").
   folds into the combine through the `moe_pending_` deferral: the residual
   (`kPrior`) and the fused inject (`kInject`) are carried until
   `HcApplyDeferred` applies them. The routed SwiGLU is computed during the
-  down-projection activation quantization (`quantize_mmq_q8_1` with `x_up`),
+  down-projection activation quantization (`quantize_mmq_q8_1_silu`),
   which avoids an extra F32 round trip. The combine's square-sum uses one
   pinned `__fmaf_rn` chain in both the deferred and separate paths.
 - Q2_0 is wired end to end inside the vendored layer (recorded in
@@ -357,9 +365,10 @@ vendored code is re-imported (see "Vendored-code obligations").
   `DenseBatch` quantizes an adapter format's whole activation batch once and
   projects it with one grouped dense-vector call; other matrices keep
   Dense's chunked dispatch.
-  The Q4_K copy of a Q8_0 draft-head prefix uses its own routed vector
-  projection at up to eight rows. Ordinary Q4_K projections and a native
-  Q4_K output head retain the dense routes.
+   The Q4_K copy of a Q8_0 draft-head prefix uses the dedicated Q4_K dense
+   kernel on Q8_1 activations at one to eight rows. It reuses matching Q8_1
+   rows when available. Ordinary Q4_K projections and native Q4_K heads,
+   including a native prefix view, use the adapter dense routes.
 - Decode projections share one Q8_1 activation row set across the formats
   that read it. The attention Q/K/V, SSM QKV/gate and PLE key/value groups
   quantize once when at least two members are quantized, and the
@@ -394,7 +403,9 @@ vendored code is re-imported (see "Vendored-code obligations").
   at a 32-half row pitch for the Q4_K, Q5_K and Q6_K attention-output
   projections; the executor dispatches those projections on the half rows
   instead of the F32 context and a separate narrow pass. Shorter,
-  other-format and last-tile calls keep the F32 route.
+  other-format and last-tile calls use the contiguous F32 specialization for
+  both dense and sparse attention tiles. Only the padded F16 specialization
+  takes an output pitch.
   Other wide inputs are narrowed from F32 through `PrepareHalfInput`. The
   int8 WMMA route
   (`KQuantWmmaGemm`/`Q8ActFillSums`) is not used. Rebuilding it over the
@@ -430,10 +441,11 @@ vendored code is re-imported (see "Vendored-code obligations").
   The stacked [QKV; gate] projection, Q8_0 or K-quant/IQ, splits its Z rows
   into a second launch on the side stream after the QKV tiles; the epilogue
   waits for them before it reads z.
-- `UnquantizedF16Gemm` handles F16 weights or BF16 weights treated as F16,
-  with F16 activation rows, in 64-row × 128-token tiles (the narrow shape
-  also used by W8A8Gemm). BF16 rows over the small-K group (the PLE
-  key/value, indexer and non-fused mixer up projections) take a 128-row ×
+- `UnquantizedF16Gemm` takes F16 activation rows. F16 weights use 64-row ×
+  64-token tiles below 1,024 tokens and 128-row × 128-token tiles from 1,024.
+  BF16 weights stage as F16 and generally use 64-row × 128-token tiles.
+  BF16 rows over the small-K group (the PLE key/value, indexer after
+  K-quant/IQ attention and non-fused mixer up projections) take a 128-row ×
   128-token tile at 512 or more tokens and the 64-row tile below; both
   stage BF16 to F16 and keep the same K order per output. The BF16
   [320,10240] mixer down projection at
@@ -448,8 +460,12 @@ vendored code is re-imported (see "Vendored-code obligations").
   the batched projection route narrows every activation row once and issues
   one call for the whole batch; the same per-output K order makes its bytes
   equal the eight-row groups. The 256-row tile also serves the HC down
-  fusion, the BF16 indexer/alpha-beta projections and the tuned F16 blaslt
-  shapes.
+  fusion, the BF16 indexer after K-quant/IQ attention, the alpha/beta
+  projections and the tuned F16 BLAS shapes.
+- For packed Q8_0 Q/K/V, the indexer narrows activations to BF16 and uses
+  `BlasLt::Gemm` on the matrix path. Decode-width projections use
+  `SmallGemm`. When the batch already supplies the Q/K/V projections, its
+  indexer key still uses `DenseBatch` with F32 activations and BF16 weights.
 - Embeddings: `EmbeddingType`/`SmallType` and the gather (`RowElement`/
   `RowBytes` via `gufo::hip::QuantBlockElement`) accept the GSQ `token_embd`
   types. Unmapped types trap on the device (`__builtin_trap()`) and throw on
@@ -552,8 +568,13 @@ Three fused paths accept BF16 weights, where UD-Q4_K_XL stores Q8_0:
   `HcMixF16Gemm` runs the up projection as `kHalfWeights + kStageBf16` on
   the 128-row `kHcMix` tile (32 hidden channels per tile across the four
   streams, with the same two K16 chains and 128-token width as the Q8_0
-  256-row specialization). The SiLU'd rank rows reach the gate buffer as
-  F16 through SiluScale + NarrowActivations. F32 down projections
+   256-row specialization). The packed Q8_0 mixer uses the upstream
+   fixed-pitch epilogue: it visits both token groups for each 16-token tile
+   and writes F32, F16 and tiled-Q8 output only where requested. The BF16
+   up tile and padded Q8_0 up tile read the supplied norm pitch. The
+   standalone combine, mix and inject kernels select fixed-pitch device
+   code for packed norms and a stride-aware specialization for padded
+   norms. The SiLU'd rank rows reach the gate buffer as F16. F32 down projections
   re-normalize into the F32 scratch buffer on the wide route.
 - Two pinned caveats: the mixed row's tiled-Q8 copy is taken only when a
   following Q8_0 dense projection consumes it and `hidden <= max_q8_cols`.
@@ -577,7 +598,9 @@ Three fused paths accept BF16 weights, where UD-Q4_K_XL stores Q8_0:
   selected when the next mixer's down projection reads only the F16 norm:
   the tiled-Q8 quantizer and its branch are compiled out, while its
   residual, normalization, deferred-update and inject paths are unchanged.
-  The Q8_0 form keeps the tiled Q8 codes.
+   The packed F16 expert combine with a tiled Q8 norm and no inject or F32
+   inject uses a fixed norm pitch and writes the tiled codes without a runtime
+   Q8 output check. Padded rows and BF16 inject use the stride-aware route.
 - Wide BF16 mixer norms use a 10240-half row. On the wide BF16 down route
   the row occupies 10272 halves, with the last 32 halves unwritten padding.
   The executor allocates the padded rows and preserves their pitch and bytes
@@ -602,20 +625,21 @@ Three fused paths accept BF16 weights, where UD-Q4_K_XL stores Q8_0:
 
 ### MTP catch-up (Q8_0 catch-up branch)
 
-The shared-Q8_0 MTP sidecar makes every mix use `Moe`'s Q8_0 catch-up
-branch. Its pinned behaviors:
-
-- The branch sets both routed id maps to -1 first; otherwise stale
-  prompt-batch histograms scatter garbage rows into live output slots.
-- The one-token down-projection GEMM writes into the caller's F16-stride
-  view. `RowScratch` advances by whole floats (the adapter's F32 layout),
-  which is twice the F16 row stride, and it cannot know the route.
-- `moe_pending_` and the deferred-epilogue flags are restored when
-  `UseScratch` is restored.
+The shared Q8_0 MTP sidecar uses separate routed gate and up MMQs at
+matrix widths, applies `Swiglu` to their F32 outputs, and projects down
+through Q8_0 MMQ. The F32 epilogue writes the block output before the
+residual combine. Catch-up that needs only the final residual keeps the
+full router and shared-expert shapes and evaluates the routed experts for
+the last row on the same MMQ path. Legacy routed MMQ uses a tile setup
+cost of 16 and compacts expert IDs with an in-place prefix scan. The
+low-bit route uses 32 and writes the block bases separately from the
+counts. Plain MMQ uses the standalone Q8_1 quantizer; fused SwiGLU
+quantization uses a separate launch. The plain Q8_0 adapter does not
+branch on a SwiGLU input.
 
 ### Multi-session batched decode (more than 8 rows)
 
-Non-Q8_0 dense projections keep the eight-row serial MMVQ waves
+Non-Q8_0 adapter projections keep the eight-row MMVQ waves
 (`MMVQ_MAX_BATCH_SIZE = kDecodeRows = 8`). The adapter's quantized formats
 quantize the whole activation batch once and run every full group in one
 grouped launch from nine rows, with a ragged tail on the 1-7-row
@@ -624,11 +648,13 @@ row keeps the eight-row wave's dot-product order and reduction. The derived
 Q8_1 rows stay live for later projections over the same rows (Q/K/V or
 QKV/gate), and a projection over different rows replaces them.
 Q5_K and Q6_K switch to the sixteen-token tile from sixteen rows; every
-other adapter format keeps the eight-row groups. The
-unquantized F32/BF16/F16 matrices keep the chunked `Dense` calls, except the
-BF16 hyper-connection down projection, which runs one grouped wide grid over
-its eight-row groups from nine rows, and the BF16 hyper-connection up
-projection, which takes one whole-batch call from 17 rows.
+other adapter format keeps the eight-row groups. Small F32, F16 and BF16
+projections run full eight-row groups in one `SmallGemm` grid and dispatch
+one narrower tail when needed. The BF16 hyper-connection down projection
+uses a different lane partition and its own grouped grid from nine rows.
+Long-K F16 GEMVs and large BF16 projections keep their decode-width
+arithmetic; the eligible BF16 hyper-connection up projection takes one
+whole-batch call from 17 rows.
 The routed experts take the complete-batch grouped route described under
 "Routed experts": one gate/up launch and one down launch per layer cover
 every row. Verification must match single-session decode row by row, and the
@@ -722,7 +748,18 @@ Breaking any of them silently breaks session or audit replay.
   projections at 1, 8, 9 and 17 rows with their vector or F16-tile
   references and grouped verification with its vector reference. A native
   Q4_K output head uses the same routes. The copied Q4_K draft head matches
-  its routed vector reference at 1 and 8 rows and rejects wider calls.
+  the dedicated dense projection on prequantized inputs at 1 and 8 rows,
+  launches no extra quantizer when those inputs are ready, and rejects
+  wider calls through both entries.
+- Small projection dispatch: `wide_verification` checks grouped launches
+  for F32 inject, F16 router and BF16 indexer tensors and compares every live
+  row with its scalar result at 9, 16 and 33 rows.
+- Packed Q8_0 attention: `wide_verification` compares raw indexer keys and
+  normalized, rotated queries with explicit BF16 activation bytes and
+  direct BLAS projections, and checks the sidecar's batched key against
+  `SmallGemm`. It also compares the shared Q8_0 sidecar's full and last-row
+  routed FFN with separate Q8_0 MMQs and the F32 epilogue, and pins the
+  legacy and low-bit tile planners at different widths.
 - Wide grouped routed gate/up: `routed_wmma_ops` runs the complete-batch
   gated vector entry at 9, 17, 33 and 64 rows for Q4_K and the six low-bit
   IQ gate/up formats, over a disjoint route and a shared route whose groups
@@ -789,7 +826,9 @@ Breaking any of them silently breaks session or audit replay.
   untouched padding, chunk-split views and deferred stream weights; the
   padded down route is rejected below 1,024 tokens. `moe_epilogue_ops` pins
   the F16- and F32-expert MoE combines' padded norms against their packed
-  form at 1,024 and 2,049 tokens.
+  form at 1,024 and 2,049 tokens. It also checks that the packed F16/Q8
+  combine uses a distinct kernel and that padded storage preserves the
+  residual, live norm and tiled Q8 bytes.
 - F32 inject: `hc_mix_ops` checks unsaturated vec4 inputs against an
   independent CPU reconstruction of each lane's rounded products and FMAs
   and the wave reduction. The F32 and expanded-BF16 weights produce identical
@@ -821,6 +860,8 @@ Breaking any of them silently breaks session or audit replay.
   rejects pitches outside the wide shape. The 1,023-token call stays on the
   contiguous route.
 - The `UnquantizedF16Gemm` route keeps one K order per output:
+  `hc_mix_ops` checks the raw F16 launch grid on either side of the
+  1,024-token boundary and compares each output with an exact dot product.
   `CheckBf16Gemm` pins the BF16 route bit-exact against the F16-staged route
   across a prefill chunk split and at widths 1-8 on the [10240,320] up
   shape, with poisoned output guards and BF16 values across F16's subnormal
@@ -843,6 +884,9 @@ Breaking any of them silently breaks session or audit replay.
   byte-exact against the separate epilogue over the same F16 rows. The fused
   MoE combine covers the gamma-null case and the deferred and separate paths
   at one-row, 96-row and 2,049-row batches.
+- The packed and padded Q8_0 mixer launches produce identical F32, F16,
+  and tiled Q8 mixed rows. The PLE test checks separate F32 and F16 launches,
+  a CPU convolution and SiLU reference, and exact advancement of history.
 - MoE: the fused epilogue residual is byte-exact against
   `MoeEpilogueVec4 + HcCombine`. The combine's square-sum and gamma-scale
   multiplies use the same pinned `__fmaf_rn`/`__fmul_rn` form in the
@@ -939,42 +983,59 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
   logit rows match the control model byte for byte. Broader output parity
   remains unqualified.
 - The iq3-xxs layered-prefill test has an intermittent exact log-probability
-  mismatch with three batched AR decoders. This case remains unqualified.
+  mismatch with three batched AR decoders.
+- IQ4-XS session replay can diverge in seeded MTP cache replay. Q4 session
+  replay can diverge in final target logits after MTP policy restore.
+- The real-model session suite covers AR and MTP for all four formats.
+  The iq4-xs GPU probe matches the scalar reference's argmax at all five
+  positions of its short reference prompt.
 
 ## Performance state
 
-The speed ratios below were measured on November 25, 2026, on AMD Strix Halo
-(`gfx1151`).
-Component measurements describe the measured shapes.
+On AMD Strix Halo (`gfx1151`), the fork's Q4 throughput at depth 32768
+is within the **1% loss tolerance** in each matched comparison with upstream.
+Both use the same completion hash and MTP trajectory: 10 cycles, 118 accepted
+drafts and 108 accepted lookup drafts. The timing tolerance does not apply
+to correctness.
+
+| Mode | Test | Q4 vs upstream, round 1 | Q4 vs upstream, round 2 |
+| --- | --- | ---: | ---: |
+| AR | pp2048, d32768 | -0.44% | -0.34% |
+| AR | tg128, d32768 | +0.14% | +0.07% |
+| MTP | pp2048, d32768 | -0.77% | -0.43% |
+| MTP | tg128, d32768 | +0.06% | +0.24% |
+
+In AR, the Q4 prefill gap grows across eight consecutive 2048-token
+extensions. A single 16384-token extension shows a 0.74–1.64% loss.
+The cause of the sustained prefill loss is unknown.
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
 of context tokens before generation;
 `tg128` is 128 generated tokens and `pp2048` is a 2048-token prompt.
+Model loading and prefix preparation are outside both timers.
 The shared Q8_0 MTP sidecar is attached in MTP mode for the MTP measurements
 and detached (`--speculative none`) for the AR measurements. Each cell
 compares a target and q4 on the same binary and uses the better of the two
-same-round matched deltas. Depth-0 cells are advisory and follow run noise
-and, for MTP, the draft acceptance
-rate; the depth-32768 cells compare the stable long-context path. Negative
-values mean the target is slower than the control.
-All cells use four-target rounds.
+same-round matched deltas. Depth-0 cells are advisory: they vary with run
+conditions and, for MTP decode, draft acceptance. The depth-32768 cells
+compare the stable long-context path. Negative values mean the target is
+slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -6.53% | -6.79% | -6.76% |
-| AR | pp2048, d32768 | -6.14% | -6.61% | -5.71% |
-| AR | tg128, d0 | +18.26% | +10.26% | +24.78% |
-| AR | tg128, d32768 | +5.26% | -1.41% | +11.17% |
-| MTP | pp2048, d0 | -6.01% | -7.17% | -5.69% |
-| MTP | pp2048, d32768 | -5.29% | -5.92% | -5.27% |
-| MTP | tg128, d0 | -3.79% | -23.42% | +19.75% |
-| MTP | tg128, d32768 | +5.83% | -0.86% | -0.73% |
+| AR | pp2048, d0 | -6.38% | -6.25% | -6.07% |
+| AR | pp2048, d32768 | -5.50% | -5.80% | -4.64% |
+| AR | tg128, d0 | +5.77% | -1.66% | +11.93% |
+| AR | tg128, d32768 | +5.38% | -0.97% | +11.18% |
+| MTP | pp2048, d0 | -7.00% | -8.07% | -7.49% |
+| MTP | pp2048, d32768 | -5.47% | -6.03% | -5.56% |
+| MTP | tg128, d0 | -3.79% | -23.72% | +19.19% |
+| MTP | tg128, d32768 | +5.67% | -1.67% | -0.88% |
 
-MTP pp2048/d32768 q4/iq3-xxs pairs measure 1471.16/1391.01 and
-1460.26/1382.94 tok/s. The AR depth-0 q4 decode control is 28.31 and
-25.14 tok/s; the MTP depth-0 q4 control is 58.94 and 58.62 tok/s. These
-cells vary across rounds.
+At depth 32768, both GSQ mixes meet the 5% throughput-loss target for
+decode and miss it for prefill. IQ4_XS measurements describe a separate
+quantization and carry no parity threshold.
 
 ### Decode
 
@@ -1031,7 +1092,8 @@ cells vary across rounds.
   and the 256-row × 16-token unquantized tile at 1-8 tokens; at 17 or more
   rows the batched projection route narrows every activation row once and
   issues one call for the whole batch. The BF16
-  small-K projections (PLE, indexer and the non-fused mixer up) use the
+   small-K projections (PLE, the indexer after K-quant/IQ attention and
+   the non-fused mixer up) use the
   128-row tile at 512 or more tokens. Quantized dense
   projections decode into F16 tiles, while the GDN producer supplies
   contiguous F16 activation rows at widths below 1,024 and rows with the
@@ -1204,16 +1266,6 @@ cells vary across rounds.
   256x128 tile spills 380 B of scratch with more than 200 spilled VGPRs.
   The 128x128 BF16 tile stays for the small-K group at 512 or more tokens.
 
-### Control
-
-- At depth 32768, UD-Q4_K_XL on the fork and `main` produces the same
-  completion hash and MTP trajectory. AR pp2048 measures 1555.30/1547.44
-  tokens/s on the fork and 1556.18/1544.30 tokens/s on `main`; AR tg128
-  measures 27.69/27.65 and 27.65/27.65 tokens/s. MTP pp2048 measures
-  1480.36/1480.60 and 1481.56/1480.34 tokens/s; MTP tg128 measures
-  109.70/109.89 and 104.28/109.44 tokens/s. The paired comparisons meet
-  the control timing bounds.
-
 ## Vendored-code obligations
 
 `kernels/rocm/mmq/VENDOR.md` records everything that must be re-applied
@@ -1228,8 +1280,9 @@ when the vendored code is updated:
 - `mmq_args::mmq_x_request` with the host-side
   `dense_tile_cols`/requested-width selection; the routed tile-width path
   uses it.
-- `quantize_mmq_q8_1`'s `x_up`, which forms the routed SwiGLU during
-  down-projection quantization.
+- `quantize_mmq_q8_1_silu` takes the gate and `x_up` rows during
+  down-projection quantization. The plain MMQ quantizer takes no `x_up`
+  argument.
 
 Policy: keep edits to vendored `mmq.hpp`/`ggml-common.h` at or near zero;
 re-imports must re-apply the recorded blocks.
