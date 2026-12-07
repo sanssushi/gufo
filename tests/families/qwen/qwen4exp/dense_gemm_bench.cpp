@@ -1,7 +1,9 @@
 // Times the dense F16 prefill projections on synthetic weights
 // (diagnostic): the Q8_0 2560 x 6144 output projection, the 2560 x 640
 // shared-expert down projection, the fused SSM projection (16384 x 2560 with
-// its convolution, and Qwen4-35B-A3B's 12288 x 2048 as `ssm4`), the stacked
+// its convolution, and Qwen4-35B-A3B's 12288 x 2048 as `ssm4`), the same SSM
+// stacks over the GSQ-RCO K-quant/IQ weight types at the fused 16384-row and
+// standalone 10240-row shapes, the stacked
 // attention projection (13312 x 2560 with norms and RoPE), and the F16
 // router (513 x 2560) and recurrent gates (96 x 2560).
 // The `w8a8` mode instead sweeps the int8-activation route over Q8_0 weights
@@ -74,6 +76,45 @@ std::vector<std::uint8_t> Q8Weights(std::size_t rows, std::size_t k,
     std::memcpy(&w[b * 34], &d, 2);
     for (int i = 0; i < 32; ++i)
       w[b * 34 + 2 + i] = static_cast<std::uint8_t>(Next(&seed));
+  }
+  return w;
+}
+
+std::uint16_t HalfBits(float v) {
+  const __half h = __float2half(v);
+  std::uint16_t bits;
+  std::memcpy(&bits, &h, 2);
+  return bits;
+}
+
+// K-quant/IQ blocks (QK_K = 256 elements), the same fixture as the routed
+// bench: random codes with model-like F16 scale fields (weights near 0.02),
+// so no output overflows F16.
+std::size_t QuantBlockBytes(q::WeightType type) {
+  return type == q::WeightType::kQ4_K   ? 144
+         : type == q::WeightType::kQ5_K ? 176
+         : type == q::WeightType::kQ6_K ? 210
+                                        : 136;  // IQ4_XS
+}
+
+std::vector<std::uint8_t> QuantWeights(q::WeightType type, std::size_t elems,
+                                       std::uint32_t seed) {
+  const std::size_t bytes = QuantBlockBytes(type);
+  const std::size_t blocks = elems / 256;
+  std::vector<std::uint8_t> w(blocks * bytes);
+  for (std::size_t i = 0; i < w.size(); i += 4) {
+    const std::uint32_t r = Next(&seed);
+    std::memcpy(&w[i], &r, std::min<std::size_t>(4, w.size() - i));
+  }
+  for (std::size_t b = 0; b < blocks; ++b) {
+    const float d =
+        4e-4F * (1.0F + 0.5F * static_cast<float>(Next(&seed) % 97) / 97);
+    const std::uint16_t dh = HalfBits(d);
+    std::memcpy(&w[b * bytes], &dh, 2);
+    if (type == q::WeightType::kQ4_K || type == q::WeightType::kQ5_K) {
+      const std::uint16_t mh = HalfBits(0.5F * d);
+      std::memcpy(&w[b * bytes + 2], &mh, 2);
+    }
   }
   return w;
 }
@@ -316,10 +357,10 @@ int main(int argc, char** argv) try {
   }
 
   // HC mixer down [320,10240]: BF16 weights (the GSQ mixes keep the file's
-  // native type) against the same values as exact F16, with the plain F16
-  // norm rows and the padded wide rows. The four outputs must be identical;
-  // the times decide whether a load-time BF16->F16 conversion changes this
-  // route's cost.
+  // native type) against the same values as exact F16, with the plain and
+  // the padded wide input rows. The three outputs must be identical; the
+  // times decide whether a load-time BF16->F16 conversion changes this
+  // route's cost. Only the BF16 route accepts a padded input.
   {
     constexpr std::size_t m = 320;
     constexpr std::size_t k = 10240;
@@ -371,7 +412,6 @@ int main(int argc, char** argv) try {
     time_case("hcdown-bf16", wb, q::WeightType::kBF16, x, 0);
     time_case("hcdown-bf16-pad", wb, q::WeightType::kBF16, padded, stride);
     time_case("hcdown-f16", wf, q::WeightType::kF16, x, 0);
-    time_case("hcdown-f16-pad", wf, q::WeightType::kF16, padded, stride);
     for (void* p :
          {static_cast<void*>(wb), static_cast<void*>(wf), static_cast<void*>(x),
           static_cast<void*>(padded), static_cast<void*>(out)})
@@ -478,6 +518,51 @@ int main(int argc, char** argv) try {
                     static_cast<void*>(conv_w), static_cast<void*>(history),
                     static_cast<void*>(qkvz), static_cast<void*>(convolved)})
       CheckHip(hipFree(p), "hipFree");
+  }
+
+  // The GSQ-RCO K-quant/IQ SSM input projection at the two shapes that reach
+  // it: the fused [QKV; gate] stack (m = 16384) and the standalone QKV stack
+  // (m = 10240), k = 2560, 2048 tokens. The IQ3_S allocation runs these four
+  // weight types here.
+  for (const std::uint32_t m : {std::uint32_t{16384}, std::uint32_t{10240}}) {
+    for (const auto type : {q::WeightType::kQ6_K, q::WeightType::kQ5_K,
+                            q::WeightType::kQ4_K, q::WeightType::kIQ4_XS}) {
+      constexpr std::uint32_t k = 2560;
+      constexpr std::uint32_t channels = 10240;
+      auto* w = Upload(QuantWeights(type, std::size_t{m} * k, 71U));
+      auto* x = Upload(Activations(std::size_t{tokens} * k, 72U));
+      std::vector<float> conv(channels * 4);
+      std::uint32_t seed = 73U;
+      for (auto& v : conv)
+        v = static_cast<float>(Next(&seed) % 1000) / 2000.0F;
+      auto* conv_w = Upload(conv);
+      auto* history =
+          static_cast<float*>(Zeros(std::size_t{3} * channels * sizeof(float)));
+      auto* qkvz =
+          static_cast<float*>(Zeros(std::size_t{tokens} * m * sizeof(float)));
+      auto* convolved = static_cast<float*>(
+          Zeros(std::size_t{tokens} * channels * sizeof(float)));
+      const double ms = MedianMs(
+          [&] {
+            if (!q::DenseQuantF16SsmGemm(gufo::core::GgmlType(type), w, x,
+                                         conv_w, history, qkvz, convolved,
+                                         tokens, m, k, channels, 4, nullptr))
+              throw std::runtime_error("DenseQuantF16SsmGemm");
+          },
+          reps);
+      const char* label = type == q::WeightType::kQ6_K   ? "q6k"
+                          : type == q::WeightType::kQ5_K ? "q5k"
+                          : type == q::WeightType::kQ4_K ? "q4k"
+                                                         : "iq4xs";
+      const std::string name =
+          std::string("ssm-") + label + (m == 16384 ? "-qkvz" : "-qkv");
+      report(name.c_str(), ms, 2.0 * tokens * m * k,
+             Hash(convolved, std::size_t{tokens} * channels * sizeof(float)));
+      for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
+                      static_cast<void*>(conv_w), static_cast<void*>(history),
+                      static_cast<void*>(qkvz), static_cast<void*>(convolved)})
+        CheckHip(hipFree(p), "hipFree");
+    }
   }
 
   // Stacked attention projection: 24 query, 24 gate, 2 key and 2 value heads.
