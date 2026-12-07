@@ -903,6 +903,14 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   return cvt.f;
 }
 
+template<typename T, typename S = float>
+__global__ void NarrowKernel(const S* x, T* out, std::size_t count) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < count) {
+    out[i] = T(static_cast<float>(x[i]));
+  }
+}
 }  // namespace
 }  // namespace gufo::models::qwen4exp::rocm
 
