@@ -8,6 +8,8 @@ std::size_t RoutedF16BlockElems(WeightType type) {
     case WeightType::kIQ2_XS:
     case WeightType::kIQ2_S:
     case WeightType::kIQ3_XXS:
+    case WeightType::kIQ3_S:
+    case WeightType::kIQ4_XS:
       return 256;
     case WeightType::kQ5_1:
     case WeightType::kQ8_0:

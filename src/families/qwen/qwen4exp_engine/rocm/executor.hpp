@@ -14,6 +14,7 @@
 #include <gufo/ext/experimental/host_allocations.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/session_mode.hpp>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -820,6 +821,9 @@ private:
   };
   bool Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
                 Q8Input* q, std::string* error_msg) const;
+  bool QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
+                   const float* x, std::uint32_t n_tokens, std::uint32_t k,
+                   Q8Input* q, std::string* error_msg) const;
   /// Q8_1 rows of a small-batch input that its producer kernel already
   /// wrote (byte-identical to Quantize's), or null.
   const void* ReadyQ8(const float* x, std::uint32_t n_tokens,

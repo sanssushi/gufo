@@ -2033,4 +2033,14 @@ void Executor::AdoptYarnFactor(Session& s, float factor) {
   UseYarn(s);
 }
 
+bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
+                           const float* x, std::uint32_t n_tokens,
+                           std::uint32_t k, Q8Input* q,
+                           std::string* error_msg) const {
+  for (const DeviceTensor* w : consumers) {
+  q->x = x;
+  q->data = nullptr;
+  q->n = n_tokens;
+  q->k = k;
+  return true;
 }  // namespace gufo::models::qwen4exp::rocm

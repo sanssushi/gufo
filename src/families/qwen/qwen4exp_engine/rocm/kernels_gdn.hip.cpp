@@ -35,7 +35,6 @@ __global__ void PleGateKernel(const float* key_n, const float* query_n,
   }
 }
 
-__global__ void PleConvKernel(const float* in, const float* w,
                               const float* history, float* out,
                               std::uint32_t n_tokens, std::uint32_t channels,
                               std::uint32_t kernel, std::uint32_t dilation,
@@ -1505,15 +1504,13 @@ void PleGate(const float* key_n, const float* query_n, const float* value,
                      stream, key_n, query_n, value, gated, hidden, streams);
 }
 
-void PleConv(const float* in, const float* w, float* history,
+void PleConv(const float* in, const void* w, WeightType wtype, float* history,
              float* history_scratch, float* out, RollbackRows snapshots,
              std::uint32_t n_tokens, std::uint32_t channels,
              std::uint32_t kernel, std::uint32_t dilation, hipStream_t stream) {
   const std::uint32_t hist = (kernel - 1) * dilation;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   hipLaunchKernelGGL(PleConvKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, in, w, history, out, n_tokens, channels, kernel,
-                     dilation, hist);
   if (snapshots.rows[0] != nullptr && n_tokens > 1) {
     const std::size_t saved = static_cast<std::size_t>(n_tokens - 1) * channels;
     hipLaunchKernelGGL(RollingSnapshotKernel, dim3(Blocks(saved * hist)),

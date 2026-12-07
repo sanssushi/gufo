@@ -15,9 +15,14 @@ void qwen4exp_mmq_set_routed_tile_cols(int cols);
 
 int qwen4exp_mmq_routed_tile_cols_for_counts(const unsigned int *counts,
                                         int n_experts);
+int qwen4exp_mmq_low_bit_tile_cols_for_counts(const unsigned int *counts,
+                                         int n_experts);
 
-int qwen4exp_mmq_q8_0_dense(
-    const void  * W_q8_0,
+// Dense quantized projection out[N][M] = W[M][K] x[N][K] for the loader's
+// dense and shexpert formats.
+int qwen4exp_mmq_dense(
+    int           weight_type,
+    const void  * W,
     const float * X_f32,
     float       * out_f32,
     int           M,
@@ -25,17 +30,21 @@ int qwen4exp_mmq_q8_0_dense(
     int           K,
     hipStream_t  stream);
 
-int qwen4exp_mmq_q4_K_moe_pair_unique(const void* W_a, const void* W_b,
-                                 const float* X_f32, const int32_t* ids,
-                                 float* out_a, float* out_b, int M, int K,
-                                 int n_tokens, int n_experts, int n_expert_used,
-                                 hipStream_t stream);
+// Dense vector projection, same formats and (M, N, K) order as qwen4exp_mmq_dense.
+int qwen4exp_mmq_dense_vec(int weight_type, const void* W, const float* X_f32,
+                      float* out, int M, int N, int K, hipStream_t stream);
+
+// qwen4exp_mmq_dense_vec over x already in qwen4exp_mmq_quantize_q8_1's layout.
+int qwen4exp_mmq_dense_vec_preq(int weight_type, const void* W, const void* X_q8,
+                           float* out, int M, int N, int K,
+                           hipStream_t stream);
 
 int qwen4exp_mmq_moe_pair_unique(int weight_type, const void* W_a, const void* W_b,
                             const float* X_f32, const int32_t* ids,
                             float* out_a, float* out_b, int M, int K,
                             int n_tokens, int n_experts, int n_expert_used,
                             hipStream_t stream);
+
 // Routed vector projection for the supported expert formats. Optional paired
 // weights use the same shape, routing and quantized input; both outputs are
 // [n_tokens][n_expert_used][M]. W_b and out_b must be supplied together.
@@ -61,8 +70,9 @@ int qwen4exp_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
                                  uint32_t* counters, int M, int K, float margin,
                                  hipStream_t stream);
 
-// Q4_K also accepts up to 64 independent rows, grouped by expert.
 // Gate/up for 1–8 tokens, with the SwiGLU result in out.
+// Formats with qwen4exp_mmq_moe_gated_batch_type also accept up to 64 independent
+// rows, grouped by expert across the complete batch.
 int qwen4exp_mmq_moe_gated_vec(int weight_type, const void* gate, const void* up,
                           const float* x, const int32_t* ids, float* out, int m,
                           int k, int tokens, int experts, int experts_used,
@@ -75,21 +85,14 @@ int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
                                int tokens, int experts, int experts_used,
                                hipStream_t stream);
 
-// One token's routed gate/up (qwen4exp_mmq_moe_gated_vec_preq, SwiGLU rows in
-// gate_out) and down projection (qwen4exp_mmq_moe_vec's expert-ordered route
-// over those rows, into down_out) in two launches: the gated launch also
-// quantizes the down input. m must be a multiple of 512; counters holds
-// experts_used * m / 32 zeroed words and is left zero.
-int qwen4exp_mmq_moe_gated_down_vec(int gate_type, const void* gate,
-                               const void* up, const void* x_q8,
-                               const int32_t* ids, float* gate_out,
-                               int down_type, const void* down,
-                               float* down_out, int m, int k, int experts,
-                               int experts_used, uint32_t* counters,
-                               hipStream_t stream);
-
 // Non-zero when qwen4exp_mmq_moe_gated_vec supports this routed expert format:
+// every one except Q5_0 and Q5_1.
 int qwen4exp_mmq_moe_gated_type(int weight_type);
+
+// Non-zero when qwen4exp_mmq_moe_gated_vec groups a batch wider than eight rows by
+// expert: Q4_K and the low-bit IQ gate/up formats.
+int qwen4exp_mmq_moe_gated_batch_type(int weight_type);
+
 size_t qwen4exp_mmq_q8_1_bytes(int N, int K);
 
 int qwen4exp_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
@@ -99,6 +102,22 @@ int qwen4exp_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
 // Wide projections (M >= 8192, K = 2560) accept up to 48 ungated rows.
 // The 320×10240 HC projection also accepts larger multiples of eight.
 // Only N output rows are written.
+
+int qwen4exp_mmq_q8_0_dense(
+    const void  * W_q8_0,
+    const float * X_f32,
+    float       * out_f32,
+    int           M,
+    int           N,
+    int           K,
+    hipStream_t  stream);
+
+int qwen4exp_mmq_q4_K_moe_pair_unique(const void* W_a, const void* W_b,
+                                 const float* X_f32, const int32_t* ids,
+                                 float* out_a, float* out_b, int M, int K,
+                                 int n_tokens, int n_experts, int n_expert_used,
+                                 hipStream_t stream);
+
 int qwen4exp_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);
@@ -122,11 +141,6 @@ int qwen4exp_mmq_q5_1_moe_raw(
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);
 
-int qwen4exp_mmq_q6_K_moe_raw(
-    const void * W, const float * X_f32, const int32_t * ids, float * out,
-    int M, int K, int n_tokens, int n_experts, int n_expert_used,
-    hipStream_t stream);
-
 int qwen4exp_mmq_q5_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -135,6 +149,8 @@ int qwen4exp_mmq_q5_K_moe_raw(
 int qwen4exp_mmq_moe_raw(
     int weight_type, const void * W, const float * X_f32, const int32_t * ids,
     float * out, int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+
 // Routed down projection whose activation is the gate/up pair's SwiGLU:
 // silu(gate)*up is formed in the activation quantize, so the wide pair path
 // skips the separate SwigluKernel pass and its F32 round trip. Produces the
@@ -143,4 +159,5 @@ int qwen4exp_mmq_moe_raw_silu(
     int weight_type, const void * W, const float * gate, const float * up,
     const int32_t * ids, float * out, int M, int K, int n_tokens,
     int n_experts, int n_expert_used, hipStream_t stream);
+
 }

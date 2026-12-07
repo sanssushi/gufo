@@ -93,10 +93,45 @@ void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                      dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
 }
 
+
+template<WeightType type, unsigned tokens>
+void LaunchSmallGemmWide(const void* w, const float* x, float* out,
+                         std::uint32_t m, std::uint32_t k, hipStream_t stream) {
+  hipLaunchKernelGGL((SmallGemmWideKernel<type, tokens>),
+                     dim3((m + kSmallGemmRows * kWideGemmRows - 1) /
+                          (kSmallGemmRows * kWideGemmRows)),
+                     dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
+}
 template<WeightType type>
 void SmallGemmForType(const void* w, const float* x, float* out,
                       std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                       hipStream_t stream) {
+  // The 16-bit few-row, long-K shapes take the wide waves.
+  constexpr bool kWide = type == WeightType::kBF16 || type == WeightType::kF16;
+  if constexpr (kWide) {
+    if (m <= 512 && k >= 8192 && tokens >= 1 && tokens <= 8) {
+      switch (tokens) {
+        case 1:
+          return LaunchSmallGemmWide<type, 1>(w, x, out, m, k, stream);
+        case 2:
+          return LaunchSmallGemmWide<type, 2>(w, x, out, m, k, stream);
+        case 3:
+          return LaunchSmallGemmWide<type, 3>(w, x, out, m, k, stream);
+        case 4:
+          return LaunchSmallGemmWide<type, 4>(w, x, out, m, k, stream);
+        case 5:
+          return LaunchSmallGemmWide<type, 5>(w, x, out, m, k, stream);
+        case 6:
+          return LaunchSmallGemmWide<type, 6>(w, x, out, m, k, stream);
+        case 7:
+          return LaunchSmallGemmWide<type, 7>(w, x, out, m, k, stream);
+        case 8:
+          return LaunchSmallGemmWide<type, 8>(w, x, out, m, k, stream);
+        default:
+          break;
+      }
+    }
+  }
   if (tokens > 8) {
     const auto groups = tokens / 8;
     hipLaunchKernelGGL((SmallGemmKernel<type, 8, true>),

@@ -242,9 +242,12 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+<<<<<<< HEAD
   // GSQ-RCO dense mixes arrive quantized: the K-quant/IQ formats run the
   // dense F16-tile WMMA GEMM at wide batch (the control's F16 class),
   // MMVQ at decode width and the adapter's MMQ for the remaining formats.
+=======
+>>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
   if (w.type != GgmlType::kF32 && w.type != GgmlType::kBF16 &&
       w.type != GgmlType::kF16) {
     const int t = static_cast<int>(w.type);
@@ -256,6 +259,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     if (qwen4exp_mmq_moe_gated_type(t) == 0) {
       AssignError(error_msg, "unsupported dense matrix format " +
                                  std::string(core::ToString(w.type)));
+<<<<<<< HEAD
       return false;
     }
     if (MatrixRows(n_tokens) && KQuantWmmaType(w.type)) {
@@ -295,6 +299,11 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   if (!MatrixRows(n_tokens) && (upstream_bf16 || w.type != GgmlType::kBF16 ||
                                 w.rows < kDecodeGemvMaxRows)) {
+=======
+    if (rc != 0) {
+      AssignError(error_msg, "dense matrix projection failed for " +
+                                 std::string(core::ToString(w.type)));
+>>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
     return true;
@@ -1290,9 +1299,13 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
             l.ssm_qkv.cols, channels, c.ssm_conv_kernel, stream_, rows);
       }
       Q8Input xq;
+<<<<<<< HEAD
       if (!QuantizeFor({&l.ssm_qkv, &l.ssm_gate}, x, n_tokens, c.hidden_size,
                        &xq, error_msg) ||
           (!convolved && !Dense(l.ssm_qkv, xq, s_.qkv, error_msg)) ||
+=======
+          !Dense(l.ssm_qkv, xq, s_.qkv, error_msg) ||
+>>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
           !Dense(l.ssm_gate, xq, s_.z, error_msg)) {
         return false;
       }
@@ -1497,6 +1510,7 @@ bool Executor::DefaultAttention(
     UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
   } else {
+<<<<<<< HEAD
     // Mixed-type layers keep their three positional tensors. Wide prefill
     // fuses each projection with its head normalization, RoPE and KV store
     // under the shared projection-head numbering; decode and verification
@@ -1534,6 +1548,14 @@ bool Executor::DefaultAttention(
       }
       UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                   nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
+=======
+    Q8Input xq;
+    if (!projections_ready &&
+         !Dense(l.attn_q, xq, s_.qg, error_msg) ||
+         !Dense(l.attn_k, xq, s_.k, error_msg) ||
+         !Dense(l.attn_v, xq, s_.v, error_msg))) {
+      return false;
+>>>>>>> 44fe5241 (feat(qwen38-flash-next): dense projection kernels for GSQ types)
     }
   }
   if (project_output && !sparse)

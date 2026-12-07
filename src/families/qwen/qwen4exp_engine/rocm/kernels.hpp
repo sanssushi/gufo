@@ -496,12 +496,23 @@ void PleGate(const float* key_n, const float* query_n, const float* value,
 /// oldest first). `history` is then advanced past the chunk.
 /// `snapshots`, when populated, receives the history as it stands after
 /// each proper prefix: [n_tokens-1][hist][channels]. The full batch's
-/// history remains in `history`.
-void PleConv(const float* in, const float* w, float* history,
+/// history remains in `history`. `w` holds `channels * kernel` weights in
+/// `wtype` encoding, K-major within a channel.
+void PleConv(const float* in, const void* w, WeightType wtype, float* history,
              float* history_scratch, float* out, RollbackRows snapshots,
              std::uint32_t n_tokens, std::uint32_t channels,
              std::uint32_t kernel, std::uint32_t dilation, hipStream_t stream);
 
+/// F32-only spelling kept for the upstream operator tests.
+inline void PleConv(const float* in, const float* w, float* history,
+                    float* history_scratch, float* out, RollbackRows snapshots,
+                    std::uint32_t n_tokens, std::uint32_t channels,
+                    std::uint32_t kernel, std::uint32_t dilation,
+                    hipStream_t stream) {
+  PleConv(in, static_cast<const void*>(w), WeightType::kF32, history,
+          history_scratch, out, snapshots, n_tokens, channels, kernel, dilation,
+          stream);
+}
 /// res[t][c] += gated[t][c] + conv[t][c] over hc_dim channels.
 void PleInject(float* res, const float* gated, const float* conv,
                std::size_t count, hipStream_t stream);

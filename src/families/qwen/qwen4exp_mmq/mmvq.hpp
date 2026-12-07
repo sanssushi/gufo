@@ -21,6 +21,14 @@ constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 4 : 8;
 }
 
+// Gated formats whose grouped kernel spans the complete verification batch:
+// the compact list holds up to eight tokens per expert across all rows.
+constexpr __host__ __device__ bool mmvq_moe_grouped_gated(ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
+           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS;
+}
+
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                             const block_q8_1* input, float* output,
                             int k, int rows, int tokens, int input_stride,
@@ -55,24 +63,15 @@ constexpr int mmvq_moe_group_ints(int tokens, int experts_used) {
   return tokens * experts_used * (tokens + 1) + 2 * (tokens * experts_used + 1);
 }
 
-// A one-token gated launch can also write the down projection's input: the
-// SwiGLU rows quantized in expert order, as quantize_row_q8_1_by_expert_hip
-// writes them (sorted ids and slot of each rank included). The last block to
-// finish a 32-row group quantizes it; counters (rows / 32 per slot, zeroed)
-// are left zero again.
-struct MoeDownQ8 {
-  block_q8_1* y{nullptr};
-  int32_t* sorted_ids{nullptr};
-  int32_t* slot_of_rank{nullptr};
-  uint32_t* counters{nullptr};
-  int y_stride{0};  ///< blocks per quantized row
-};
-
+void mul_mat_vec_dense_multi(const void* weights, ggml_type type,
+                             const block_q8_1* input, const int32_t* ids,
+                             float* output, int k, int rows, int tokens,
+                             int input_stride, hipStream_t stream);
 void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                            const block_q8_1* input, const int32_t* ids,
                            int32_t* groups, float* output, int k, int rows,
                            int tokens, int experts_used, int input_stride,
-                           hipStream_t stream, MoeDownQ8 down_q8 = {});
+                           hipStream_t stream);
 
 // Rows over MMVQ_MAX_BATCH_SIZE: experts shared by 2..8 rows read their
 // weights once; experts a single row uses take one wave32 per four rows. Both

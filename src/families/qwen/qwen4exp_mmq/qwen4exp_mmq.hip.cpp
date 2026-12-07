@@ -43,8 +43,8 @@ extern "C" void qwen4exp_mmq_set_routed_tile_cols(int cols) {
     g_routed_tile_cols = cols > 0 ? cols : 0;
 }
 
-extern "C" int qwen4exp_mmq_routed_tile_cols_for_counts(
-        const unsigned int *counts, int n_experts) {
+template <int kPanel>
+static int routed_tile_cols_for_counts(const unsigned int *counts, int n_experts) {
 
     if (!counts || n_experts <= 0) return 0;
     int best_cols = 0;
@@ -63,6 +63,17 @@ extern "C" int qwen4exp_mmq_routed_tile_cols_for_counts(
         }
     }
     return best_cols;
+}
+
+extern "C" int qwen4exp_mmq_routed_tile_cols_for_counts(
+        const unsigned int *counts, int n_experts) {
+    return routed_tile_cols_for_counts<16>(counts, n_experts);
+}
+
+extern "C" int qwen4exp_mmq_low_bit_tile_cols_for_counts(
+        const unsigned int *counts, int n_experts) {
+    // Low-bit MMQ pays more to re-stream and re-decode the weights.
+    return routed_tile_cols_for_counts<32>(counts, n_experts);
 }
 
 __global__ static void qwen4exp_mmq_sanitize_f32_kernel(float *p, uint64_t n) {
@@ -86,6 +97,28 @@ ggml_backend_hip_context * get_ctx_for_device(int device) {
     return cached[device].get();
 }
 
+// Prompt arithmetic must stay independent of the chunk width: the tile-width
+// rule in mul_mat_q_case fits ncols_max, so a bulk prefill and its chunks pick
+// different template instantiations, which accumulate in different orders.
+// Dense callers request the widest usable tile instead, like the routed pin.
+template <ggml_type type>
+static int dense_tile_cols(const int cc, const size_t smpbo,
+                           const int warp_size, const int nwarps,
+                           const int mmq_y) {
+    const int mmq_x_max = get_mmq_x_max_host(cc);
+    const int ncw = (amd_wmma_available(cc) && !amd_mfma_available(cc))
+            ? QWEN4EXP_WMMA_MMQ_NCW : 1;
+    int best = 0;
+    for (int mmq_x = 8; mmq_x <= mmq_x_max; mmq_x += 8) {
+        const int granularity = mmq_get_granularity_host(mmq_x, cc);
+        if (mmq_x % (granularity * ncw) != 0) continue;
+        if (mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size, nwarps)
+                > smpbo) continue;
+        best = mmq_x;
+    }
+    return best;
+}
+
 template <ggml_type type>
 int qwen4exp_mmq_dense_impl(
         const char  * tag,
@@ -105,14 +138,16 @@ int qwen4exp_mmq_dense_impl(
         fprintf(stderr, "%s: bad shape M=%d N=%d K=%d\n", tag, M, N, K);
         return -1;
     }
-    if (K % 32 != 0) {
+    if (K % ggml_blck_size(type) != 0) {
 
-        fprintf(stderr, "%s: K=%d must be a multiple of 32\n", tag, K);
+        fprintf(stderr, "%s: K=%d is not a whole weight block\n", tag, K);
         return -1;
     }
 
     const int dev = ggml_hip_get_device();
     const int cc  = ggml_hip_info().devices[dev].cc;
+    const size_t smpbo = ggml_hip_info().devices[dev].smpbo;
+    const int warp_size = ggml_hip_info().devices[dev].warp_size;
 
     ggml_backend_hip_context * ctx = get_ctx_for_device(dev);
     if (!ctx) {
@@ -177,6 +212,15 @@ int qwen4exp_mmq_dense_impl(
         type == GGML_TYPE_Q8_0 && !use_stream_k;
     args.sanitize_output = inline_sanitize;
 
+    args.mmq_x_request = dense_tile_cols<type>(
+        cc, smpbo, warp_size, mmq_get_nwarps_host(cc, warp_size),
+        get_mmq_y_host(cc));
+    if (args.mmq_x_request <= 0) {
+        fprintf(stderr, "%s: no usable tile width for type %d\n", tag,
+                (int)type);
+        return -1;
+    }
+
     mul_mat_q_case<type>(*ctx, args, stream);
 
     err = hipGetLastError();
@@ -190,13 +234,60 @@ int qwen4exp_mmq_dense_impl(
     return 0;
 }
 
+extern "C" int qwen4exp_mmq_dense(
+        int weight_type, const void * W, const float * X, float * out,
+        int M, int N, int K, hipStream_t stream) {
+    switch (static_cast<ggml_type>(weight_type)) {
+        case GGML_TYPE_Q8_0:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_Q8_0>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q2_0:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_Q2_0>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q4_K:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_Q4_K>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q5_K:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_Q5_K>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_Q6_K:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_Q6_K>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ2_XXS:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ2_XXS>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ2_XS:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ2_XS>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ2_S:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ2_S>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ3_XXS:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ3_XXS>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ3_S:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ3_S>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ4_NL:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ4_NL>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        case GGML_TYPE_IQ4_XS:
+            return qwen4exp_mmq_dense_impl<GGML_TYPE_IQ4_XS>(
+                "qwen4exp_mmq_dense", W, X, out, M, N, K, stream);
+        default:
+            fprintf(stderr, "qwen4exp_mmq_dense: unsupported weight type %d\n",
+                    weight_type);
+            return -1;
+    }
+}
+
 extern "C" int qwen4exp_mmq_q8_0_dense(
         const void * W, const float * X, float * out,
         int M, int N, int K, hipStream_t stream) {
     return qwen4exp_mmq_dense_impl<GGML_TYPE_Q8_0>("qwen4exp_mmq_q8_0_dense", W, X, out, M, N, K, stream);
 }
 
-template <ggml_type type>
+template <ggml_type type, bool plain = false>
 int qwen4exp_mmq_moe_impl(
         const char    * tag,
         const void    * W,
@@ -221,8 +312,8 @@ int qwen4exp_mmq_moe_impl(
                 tag, M, K, n_tokens, n_experts, n_expert_used);
         return -1;
     }
-    if (K % 32 != 0) {
-        fprintf(stderr, "%s: K=%d must be a multiple of 32\n", tag, K);
+    if (K % ggml_blck_size(type) != 0) {
+        fprintf(stderr, "%s: K=%d is not a whole weight block\n", tag, K);
         return -1;
     }
     if (n_expert_used > n_experts) {
@@ -258,9 +349,16 @@ int qwen4exp_mmq_moe_impl(
     const int si1  = n_expert_used;
     const int sis1 = 1;
 
-    ggml_hip_launch_mm_ids_helper(
-        ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-        n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K ||
+        type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1) {
+        ggml_hip_launch_mm_ids_helper(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    } else {
+        ggml_hip_launch_mm_ids_helper_split(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, n_tokens, n_expert_used, (int)ne11, si1, sis1, stream);
+    }
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -279,12 +377,19 @@ int qwen4exp_mmq_moe_impl(
     const int64_t s12_src = (int64_t)K * ne11;
     const int64_t s13_src = (int64_t)K * ne11 * ne12;
 
+    if (!plain && X_up != nullptr) {
+        quantize_mmq_q8_1_silu_hip(
             X_f32, X_up, ids_src1.get(), (void *)src1_q8_1.get(),
+            type, K, s11_src, s12_src, s13_src,
+            ne10_padded, ne_get_rows, 1, 1,
+            stream);
+    } else {
         quantize_mmq_q8_1_hip(
             X_f32, ids_src1.get(), (void *)src1_q8_1.get(),
             type, K, s11_src, s12_src, s13_src,
             ne10_padded, ne_get_rows, 1, 1,
             stream);
+    }
 
     err = hipGetLastError();
     if (err != hipSuccess) {
@@ -353,6 +458,7 @@ int qwen4exp_mmq_moe_impl(
     return 0;
 }
 
+// The fused gate/up SwiGLU vector path excludes Q5_0 and Q5_1.
 extern "C" int qwen4exp_mmq_moe_gated_type(int weight_type) {
   switch (static_cast<ggml_type>(weight_type)) {
     case GGML_TYPE_Q4_K:
@@ -370,21 +476,27 @@ extern "C" int qwen4exp_mmq_moe_gated_type(int weight_type) {
       return 1;
     default:
       return 0;
+  }
+}
+
+// Non-zero when the gated vector entry groups a complete verification batch
+// (up to MMVQ_MAX_ROUTED_BATCH rows) by expert for this routed format.
+extern "C" int qwen4exp_mmq_moe_gated_batch_type(int weight_type) {
+  const auto type = static_cast<ggml_type>(weight_type);
+  return type == GGML_TYPE_Q4_K || mmvq_moe_grouped_gated(type) ? 1 : 0;
+}
+
 static int moe_vector_projection(const char* tag, int weight_type, const void* W,
                                  const float* X_f32, const int32_t* ids,
                                  float* out_f32, int M, int K, int n_tokens,
                                  int n_experts, int n_expert_used,
                                  hipStream_t stream, const void* W_b,
                                  float* out_b, bool gated,
-                                 const void* X_q8 = nullptr) {
+                                 const void* X_q8 = nullptr,
+                                 bool dense_rows = false) {
   const auto type = static_cast<ggml_type>(weight_type);
-  if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-      type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
-      type != GGML_TYPE_Q2_0 && type != GGML_TYPE_IQ2_XXS &&
-      type != GGML_TYPE_IQ2_XS && type != GGML_TYPE_IQ2_S &&
-      type != GGML_TYPE_IQ3_XXS && type != GGML_TYPE_IQ3_S &&
-      type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_IQ4_XS &&
-      type != GGML_TYPE_Q6_K) {
+  if (!qwen4exp_mmq_moe_gated_type(weight_type) && type != GGML_TYPE_Q5_1 &&
+      type != GGML_TYPE_Q5_0) {
     fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
     return -1;
   }
@@ -410,11 +522,12 @@ static int moe_vector_projection(const char* tag, int weight_type, const void* W
     return -1;
   }
   const int max_gated_rows =
-      type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMVQ_MAX_ROUTED_BATCH
-                                                       : MMVQ_MAX_BATCH_SIZE;
+      type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+              mmvq_moe_grouped_gated(type)
+          ? MMVQ_MAX_ROUTED_BATCH
+          : MMVQ_MAX_BATCH_SIZE;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
-                (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-                 type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q8_0))) {
+                !qwen4exp_mmq_moe_gated_type(weight_type))) {
     fprintf(stderr,
             "%s: gated vector exceeds its format's row or expert limit\n",
             tag);
@@ -436,7 +549,7 @@ static int moe_vector_projection(const char* tag, int weight_type, const void* W
   const bool by_expert =
       !gated && !W_b && !X_q8 &&
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+       type == GGML_TYPE_Q5_K) &&
       (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
@@ -509,10 +622,20 @@ static int moe_vector_projection(const char* tag, int weight_type, const void* W
   for (int projection = 0; projection < (W_b ? 2 : 1); ++projection) {
     const void* weights = projection == 0 ? W : W_b;
     float* output = projection == 0 ? out_f32 : out_b;
-    mul_mat_vec_moe_dispatch(weights, type, input,
-                             by_expert ? sorted_ids : ids, output, K, M,
-                             n_tokens, n_expert_used, input_stride, stream,
-                             slot_of_rank);
+    if (dense_rows && n_experts == 1 && n_expert_used == 1 &&
+        n_tokens > 1 && n_tokens <= MMVQ_MAX_ROUTED_BATCH) {
+      // The single-expert dense contract: every token shares the zero id, so
+      // the multi-token waves compute them per weight-row pair. Wider batches
+      // keep the same eight-row groups in one grouped launch. Routed callers
+      // keep the dispatch below because their ids may include inactive slots.
+      mul_mat_vec_dense_multi(weights, type, input, ids, output, K, M,
+                              n_tokens, input_stride, stream);
+    } else {
+      mul_mat_vec_moe_dispatch(weights, type, input,
+                               by_expert ? sorted_ids : ids, output, K, M,
+                               n_tokens, n_expert_used, input_stride, stream,
+                               slot_of_rank);
+    }
 
     err = hipGetLastError();
     if (err != hipSuccess) {
@@ -605,77 +728,60 @@ extern "C" int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate
                                experts_used, stream, up, nullptr, true, x_q8);
 }
 
-extern "C" int qwen4exp_mmq_moe_gated_down_vec(
-    int gate_type, const void* gate, const void* up, const void* x_q8,
-    const int32_t* ids, float* gate_out, int down_type, const void* down,
-    float* down_out, int m, int k, int experts, int experts_used,
-    uint32_t* counters, hipStream_t stream) {
-  constexpr const char* tag = "qwen4exp_mmq_moe_gated_down_vec";
-  const auto gtype = static_cast<ggml_type>(gate_type);
-  const auto dtype = static_cast<ggml_type>(down_type);
-  if (!gate || !up || !x_q8 || !ids || !gate_out || !down || !down_out ||
-      !counters || m <= 0 || k <= 0 || experts_used <= 1 ||
-      experts_used > 32 || experts_used > experts ||
-      m % MATRIX_ROW_PADDING != 0 || k % ggml_blck_size(gtype) != 0 ||
-      m % ggml_blck_size(dtype) != 0 ||
-      (gtype != GGML_TYPE_Q4_K && gtype != GGML_TYPE_Q5_K &&
-       gtype != GGML_TYPE_Q6_K && gtype != GGML_TYPE_Q8_0) ||
-      (dtype != GGML_TYPE_Q5_1 && dtype != GGML_TYPE_Q8_0 &&
-       dtype != GGML_TYPE_Q5_K && dtype != GGML_TYPE_Q6_K)) {
-    fprintf(stderr, "%s: unsupported arguments\n", tag);
-    return -1;
-  }
-  const int dev = ggml_hip_get_device();
-  ggml_backend_hip_context* ctx = get_ctx_for_device(dev);
-  if (!ctx) {
-    fprintf(stderr, "%s: failed to get HIP context for device %d\n", tag, dev);
-    return -1;
-  }
-  // The down projection's slot rows in expert order (see
-  // moe_vector_projection's by_expert route), written by the gated launch.
-  const size_t q8_bytes =
-      size_t(experts_used) * (m / QK8_1) * sizeof(block_q8_1);
-  ggml_hip_pool_alloc<char> pool(qwen4exp_pool_for_stream(ctx->device, stream),
-                                 q8_bytes + 2 * size_t(experts_used) *
-                                                sizeof(int32_t));
-  auto* y = reinterpret_cast<block_q8_1*>(pool.get());
-  auto* sorted_ids = reinterpret_cast<int32_t*>(pool.get() + q8_bytes);
-  int32_t* slot_of_rank = sorted_ids + experts_used;
-  MoeDownQ8 down_q8;
-  down_q8.y = y;
-  down_q8.sorted_ids = sorted_ids;
-  down_q8.slot_of_rank = slot_of_rank;
-  down_q8.counters = counters;
-  down_q8.y_stride = m / QK8_1;
-  const int input_stride = GGML_PAD(k, MATRIX_ROW_PADDING) / QK8_1;
-  mul_mat_vec_moe_gated(gate, up, gtype, static_cast<const block_q8_1*>(x_q8),
-                        ids, nullptr, gate_out, k, m, 1, experts_used,
-                        input_stride, stream, down_q8);
-  hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    fprintf(stderr, "%s: gated launch failed: %s\n", tag,
-            hipGetErrorString(err));
-    return -3;
-  }
-  mul_mat_vec_moe_dispatch(down, dtype, y, sorted_ids, down_out, m, k,
-                           experts_used, 1, down_q8.y_stride, stream,
-                           slot_of_rank);
-  err = hipGetLastError();
-  if (err != hipSuccess) {
-    fprintf(stderr, "%s: down launch failed: %s\n", tag,
-            hipGetErrorString(err));
-    return -3;
-  }
-  return 0;
-}
-
 extern "C" int qwen4exp_mmq_q8_0_moe_raw(const void* W, const float* X,
                                     const int32_t* ids, float* out, int M,
                                     int K, int n_tokens, int n_experts,
                                     int n_expert_used, hipStream_t stream) {
-  return qwen4exp_mmq_moe_impl<GGML_TYPE_Q8_0>(
+  return qwen4exp_mmq_moe_impl<GGML_TYPE_Q8_0, true>(
       "qwen4exp_mmq_q8_0_moe_raw", W, X, ids, out, M, K, n_tokens, n_experts,
       n_expert_used, stream, nullptr, nullptr);
+}
+
+// The dense product is the routed one with a single expert slot per token and
+// every token routed to it; the [N][1][M] output is the dense [N][M] layout.
+static int dense_vector_projection(const char* tag, int weight_type,
+                                   const void* W, const float* X_f32,
+                                   const void* X_q8, float* out_f32, int M,
+                                   int N, int K, hipStream_t stream) {
+  // Same formats as qwen4exp_mmq_dense: the routed set without Q5_0 and Q5_1,
+  // so decode and prefill accept one dense set.
+  if (!qwen4exp_mmq_moe_gated_type(weight_type)) {
+    fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
+    return -1;
+  }
+  if (!W || !(X_f32 || X_q8) || !out_f32 || M <= 0 || K <= 0 || N <= 0) {
+    fprintf(stderr, "%s: bad arguments M=%d N=%d K=%d\n", tag, M, N, K);
+    return -1;
+  }
+  ggml_backend_hip_context* ctx = get_ctx_for_device(ggml_hip_get_device());
+  if (!ctx) {
+    fprintf(stderr, "%s: failed to get HIP context\n", tag);
+    return -1;
+  }
+  ggml_hip_pool_alloc<int32_t> ids(qwen4exp_pool_for_stream(ctx->device, stream),
+                                   (size_t)N);
+  if (hipMemsetAsync(ids.get(), 0, (size_t)N * sizeof(int32_t), stream) !=
+      hipSuccess) {
+    fprintf(stderr, "%s: failed to zero expert ids\n", tag);
+    return -2;
+  }
+  return moe_vector_projection(tag, weight_type, W, X_f32, ids.get(), out_f32,
+                               M, K, N, 1, 1, stream, nullptr, nullptr, false,
+                               X_q8, true);
+}
+
+extern "C" int qwen4exp_mmq_dense_vec(int weight_type, const void* W,
+                                 const float* X_f32, float* out_f32, int M,
+                                 int N, int K, hipStream_t stream) {
+  return dense_vector_projection("qwen4exp_mmq_dense_vec", weight_type, W, X_f32,
+                                 nullptr, out_f32, M, N, K, stream);
+}
+
+extern "C" int qwen4exp_mmq_dense_vec_preq(int weight_type, const void* W,
+                                      const void* X_q8, float* out_f32, int M,
+                                      int N, int K, hipStream_t stream) {
+  return dense_vector_projection("qwen4exp_mmq_dense_vec_preq", weight_type, W,
+                                 nullptr, X_q8, out_f32, M, N, K, stream);
 }
 
 static int moe_mmq_projection(int weight_type, const char* tag, const void* W,
@@ -685,41 +791,80 @@ static int moe_mmq_projection(int weight_type, const char* tag, const void* W,
                               hipStream_t stream, const void* W_b,
                               float* out_b, const float* X_up = nullptr) {
   switch (static_cast<ggml_type>(weight_type)) {
+    case GGML_TYPE_Q5_0:
+      return qwen4exp_mmq_moe_impl<GGML_TYPE_Q5_0>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q4_K:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q4_K>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q5_K:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q5_K>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q6_K:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q6_K>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q5_1:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q5_1>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q8_0:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q8_0>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_Q2_0:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_Q2_0>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ2_XXS:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ2_XXS>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ2_XS:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ2_XS>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ2_S:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ2_S>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ3_XXS:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ3_XXS>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ3_S:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ3_S>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ4_NL:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ4_NL>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     case GGML_TYPE_IQ4_XS:
       return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ4_XS>(
+          tag, W, X_f32, ids, out_f32, M, K, n_tokens, n_experts, n_expert_used,
+          stream, W_b, out_b, X_up);
     default:
       fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
       return -1;
+  }
+}
+
 extern "C" int qwen4exp_mmq_moe_raw(
         int weight_type, const void * W, const float * X, const int32_t * ids,
         float * out, int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        hipStream_t stream) {
+    if (weight_type == GGML_TYPE_Q8_0)
+        return qwen4exp_mmq_q8_0_moe_raw(W, X, ids, out, M, K, n_tokens, n_experts,
+                                    n_expert_used, stream);
     return moe_mmq_projection(weight_type, "qwen4exp_mmq_moe_raw", W, X, ids, out, M,
                               K, n_tokens, n_experts, n_expert_used, stream,
                               nullptr, nullptr);
+}
+
 // The routed down projection over the gate/up pair's SwiGLU: silu(gate)*up is
 // formed in the activation quantize, so the wide pair path skips the separate
 // SwigluKernel pass and its F32 round trip. Codes are bit-identical to
@@ -732,13 +877,18 @@ extern "C" int qwen4exp_mmq_moe_raw_silu(
     return moe_mmq_projection(weight_type, "qwen4exp_mmq_moe_raw_silu", W, gate,
                               ids, out, M, K, n_tokens, n_experts,
                               n_expert_used, stream, nullptr, nullptr, up);
+}
+
 extern "C" int qwen4exp_mmq_moe_pair_unique(
     int weight_type, const void * W_a, const void * W_b, const float * X,
     const int32_t * ids, float * out_a, float * out_b, int M, int K,
     int n_tokens, int n_experts, int n_expert_used, hipStream_t stream) {
+    if (!W_b || !out_b) return -1;
     return moe_mmq_projection(weight_type, "qwen4exp_mmq_moe_pair_unique", W_a, X,
                               ids, out_a, M, K, n_tokens, n_experts,
                               n_expert_used, stream, W_b, out_b);
+}
+
 extern "C" int qwen4exp_mmq_q4_K_moe_raw(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -760,15 +910,6 @@ extern "C" int qwen4exp_mmq_q5_K_moe_raw(
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
         hipStream_t stream) {
     return qwen4exp_mmq_moe_impl<GGML_TYPE_Q5_K>("qwen4exp_mmq_q5_K_moe_raw", W, X, ids, out, M, K,
-                                            n_tokens, n_experts, n_expert_used, stream,
-                                            nullptr, nullptr);
-}
-
-extern "C" int qwen4exp_mmq_q6_K_moe_raw(
-        const void * W, const float * X, const int32_t * ids, float * out,
-        int M, int K, int n_tokens, int n_experts, int n_expert_used,
-        hipStream_t stream) {
-    return qwen4exp_mmq_moe_impl<GGML_TYPE_Q6_K>("qwen4exp_mmq_q6_K_moe_raw", W, X, ids, out, M, K,
                                             n_tokens, n_experts, n_expert_used, stream,
                                             nullptr, nullptr);
 }
@@ -956,6 +1097,8 @@ extern "C" int qwen4exp_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gat
 template void mul_mat_q_case<GGML_TYPE_Q8_0>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q4_K>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_Q5_0>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_1>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);

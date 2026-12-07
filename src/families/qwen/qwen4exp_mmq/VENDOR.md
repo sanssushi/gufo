@@ -6,10 +6,10 @@ The upstream source directory is `ggml/src/ggml-cuda`; Gufo builds these
 sources with HIP for AMD RDNA 3.5 APUs (`gfx1151` Strix Halo, `gfx1150`
 Strix Point).
 
-`qwen4exp_mmq.h` is the public adapter. It supplies Q8_0 dense projections and
-Q4_K, Q5_K, Q5_1 and Q8_0 routed expert projections, including the paired
-Q4_K gate/up path. `qwen4exp_ggml_stubs.*` supplies the minimal context and scratch
-pool without the ggml graph runtime. Gufo owns scheduling and HIP graphs.
+`qwen4exp_mmq.h` is the public adapter. It supplies dense, shexpert and head
+projections for Q8_0, Q2_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS, and routed expert projections for the
+scratch pool without the ggml graph runtime. Gufo owns scheduling and HIP graphs.
 
 Local additions beyond the import (GSQ-RCO support) live beside their
 upstream neighbors: `block_q2_0` plus `QK2_0`/`QI2_0`/`QR2_0` in
@@ -21,6 +21,7 @@ with `__fadd_rn`/`__fmaf_rn` (every typed vec-dot case in `mmq.hpp` from
 it; chunk-width exactness depends on this (`test(qwen38-flash-next): cover
 chunk-width exactness` pins it). `mmq_args::mmq_x_request` and the host
 requested-width selection (`mmq.hpp:4085`, `4324-4329`) let the caller pick
+the column-tile width; `qwen4exp_mmq_set_routed_tile_cols` and `dense_tile_cols`
 
 The kernels use native HIP runtime, hipBLAS and HIP numeric types. The
 upstream runtime aliases, NVIDIA capability dispatch and PTX branches have
