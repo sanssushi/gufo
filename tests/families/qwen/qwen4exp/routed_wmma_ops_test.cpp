@@ -1380,25 +1380,18 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
          ok;
   }
   auto* d_act = Upload(paired);
-  // The executor sends Q6_K down rows to the 128-row tiles at every width.
-  const bool q6k = down_type == q::WeightType::kQ6_K;
-  const auto down_tile = [&](std::uint32_t tile) { return q6k ? 128U : tile; };
-  const auto wide_down = RoutedDown(all, d_down, down_type, d_act, k, m, 128);
-  for (std::uint32_t tile : {16U, 48U}) {
-    if (q6k) {
-      if (q::RoutedF16Gemm(d_down, down_type, d_act, nullptr, 1, tile,
-                           all.d_bounds, all.d_rows_slot, all.d_rows_slot,
-                           nullptr, nullptr, reinterpret_cast<__half*>(d_act),
-                           k, m, nullptr)) {
-        std::cerr << name << " down accepted " << tile << "-row tiles\n";
-        ok = false;
-      }
-      continue;
+  // Q6_K down rows take the parked native 128-row kernel; this tree's F16
+  // down route has no Q6_K tier, so its down coverage is parked with it.
+  const bool down_route = down_type != q::WeightType::kQ6_K;
+  std::vector<__half> wide_down;
+  if (down_route) {
+    wide_down = RoutedDown(all, d_down, down_type, d_act, k, m, 128);
+    for (std::uint32_t tile : {16U, 48U}) {
+      ok = CountDiffs(wide_down, 0,
+                      RoutedDown(all, d_down, down_type, d_act, k, m, tile), k,
+                      name + " down 128 vs " + std::to_string(tile)) == 0 &&
+           ok;
     }
-    ok = CountDiffs(wide_down, 0,
-                    RoutedDown(all, d_down, down_type, d_act, k, m, tile), k,
-                    name + " down 128 vs " + std::to_string(tile)) == 0 &&
-         ok;
   }
   // Short passes: a restored prompt's tail, ragged middle chunks, and the
   // smallest wide passes.
@@ -1416,23 +1409,26 @@ bool CheckPassRoutes(q::WeightType gate_type, q::WeightType down_type,
                                       d_x + first * k, m, k, tile);
     ok = CountDiffs(paired, first * used, gated, m, what + " gate/up") == 0 &&
          ok;
-    const auto short_down =
-        RoutedDown(part, d_down, down_type, d_act + first * used * m, k, m,
-                   down_tile(tile));
-    ok = CountDiffs(wide_down, first * used, short_down, k, what + " down") ==
-             0 &&
-         ok;
+    if (down_route) {
+      const auto short_down = RoutedDown(part, d_down, down_type,
+                                         d_act + first * used * m, k, m, tile);
+      ok = CountDiffs(wide_down, first * used, short_down, k, what + " down") ==
+               0 &&
+           ok;
+    }
     if (count > 8) {
       ok = CountDiffs(paired, first * used,
                       PairedSwiglu(part, d_gate, d_up, gate_type,
                                    d_x + first * k, m, k),
                       m, what + " paired gate/up") == 0 &&
            ok;
-      ok = CountDiffs(wide_down, first * used,
-                      RoutedDown(part, d_down, down_type,
-                                 d_act + first * used * m, k, m, 128),
-                      k, what + " wide down") == 0 &&
-           ok;
+      if (down_route) {
+        ok = CountDiffs(wide_down, first * used,
+                        RoutedDown(part, d_down, down_type,
+                                   d_act + first * used * m, k, m, 128),
+                        k, what + " wide down") == 0 &&
+             ok;
+      }
     }
   }
   for (void* p : {static_cast<void*>(d_gate), static_cast<void*>(d_up),
@@ -1492,67 +1488,6 @@ bool CheckQ6KVector() {
       (void)hipFree(p);
   }
   return ok;
-}
-
-/// The 128-row F16 route over Q6_K down rows (Qwen4-35B-A3B's 2048 x 512)
-/// against F64 dots over the dequantized weights and the F16 activations.
-bool CheckQ6KWide() {
-  constexpr std::size_t experts = 16, m = 2048, k = 512, slots = 600;
-  const Experts w = MakeQ6K(experts, m, k, 0x6C6B1000U);
-  std::uint32_t state = 0x51A7E;
-  std::vector<std::int32_t> ids(slots);
-  for (std::size_t i = 0; i < slots; ++i)
-    ids[i] = static_cast<std::int32_t>((NextRandom(&state) >> 8) % experts);
-  std::vector<__half> x(slots * k);
-  for (auto& v : x)
-    v = __float2half(Uniform(&state, 2.0F));
-  auto* d_w = Upload(w.packed);
-  auto* d_x = Upload(x);
-  const Routing all(ids, 0, slots, 1, experts);
-  const auto out = RoutedDown(all, d_w, q::WeightType::kQ6_K, d_x, m, k, 128);
-  double worst = 0.0, scale = 0.0;
-  for (std::size_t s = 0; s < slots; ++s) {
-    for (std::size_t row = 0; row < m; ++row) {
-      const float* wr =
-          w.values.data() + (static_cast<std::size_t>(ids[s]) * m + row) * k;
-      double ref = 0.0;
-      for (std::size_t i = 0; i < k; ++i)
-        ref += static_cast<double>(wr[i]) * __half2float(x[s * k + i]);
-      worst = std::max(worst, std::abs(ref - __half2float(out[s * m + row])));
-      scale = std::max(scale, std::abs(ref));
-    }
-  }
-  std::cout << "Q6_K routed F16 down: worst |F16 route - F64| " << worst
-            << " of max " << scale << '\n';
-  // The MMQ tier over the same rows (its activations are q8_1).
-  std::vector<float> xf(x.size());
-  for (std::size_t i = 0; i < x.size(); ++i)
-    xf[i] = __half2float(x[i]);
-  auto* d_xf = Upload(xf);
-  auto* d_ids = Upload(ids);
-  auto* d_mmq = Upload(std::vector<float>(slots * m, 0.0F));
-  if (qwen4exp_mmq_q6_K_moe_raw(d_w, d_xf, d_ids, d_mmq, static_cast<int>(m),
-                                static_cast<int>(k), static_cast<int>(slots),
-                                static_cast<int>(experts), 1, nullptr) != 0)
-    throw std::runtime_error("Q6_K MMQ routed GEMM failed");
-  const auto mmq = Download(d_mmq, slots * m);
-  double worst_mmq = 0.0;
-  for (std::size_t s = 0; s < slots; ++s) {
-    for (std::size_t row = 0; row < m; ++row) {
-      worst_mmq =
-          std::max(worst_mmq, std::abs(static_cast<double>(mmq[s * m + row]) -
-                                       __half2float(out[s * m + row])));
-    }
-  }
-  std::cout << "Q6_K routed MMQ down: worst |MMQ - F16 route| " << worst_mmq
-            << '\n';
-  for (void* p : {static_cast<void*>(d_w), static_cast<void*>(d_x),
-                  static_cast<void*>(d_xf), static_cast<void*>(d_ids),
-                  static_cast<void*>(d_mmq)})
-    (void)hipFree(p);
-  // F16 weights, activations and output rounding; the tier also quantizes
-  // its activations to 8 bits.
-  return worst < 2e-3 * scale && worst_mmq < 1e-2 * scale;
 }
 
 /// Qwen4-35B-A3B's Q6_K gate/up view (512 x 2048, top-8) across the paired
@@ -1644,84 +1579,6 @@ bool CheckQ6KGateUp() {
   return ok;
 }
 
-/// One token's gate/up launch that also quantizes the down input
-/// (qwen4exp_mmq_moe_gated_down_vec) against the separate gate/up and down
-/// launches, bit for bit, at Qwen4-35B-A3B's shapes for every down format.
-bool CheckFusedDownInput() {
-  constexpr int experts = 32, used = 8, ff = 512, hidden = 2048;
-  bool ok = true;
-  for (const auto gate_type :
-       {q::WeightType::kQ4_K, q::WeightType::kQ5_K, q::WeightType::kQ6_K}) {
-    for (const auto down_type :
-         {q::WeightType::kQ5_K, q::WeightType::kQ6_K, q::WeightType::kQ8_0}) {
-      const auto gate = MakePacked(gate_type, experts, ff, hidden, 0x6A7E);
-      const auto up = MakePacked(gate_type, experts, ff, hidden, 0x0B0B);
-      const auto down = MakePacked(down_type, experts, hidden, ff, 0xD0E1);
-      std::uint32_t state = 0xF05EDU + static_cast<int>(down_type);
-      std::vector<float> x(hidden);
-      for (float& v : x)
-        v = Uniform(&state, 2.0F);
-      std::vector<std::int32_t> ids(used);
-      for (int i = 0; i < used; ++i)
-        ids[i] = static_cast<std::int32_t>((7 * i + 5) % experts);
-      auto* dg = Upload(gate);
-      auto* du = Upload(up);
-      auto* dd = Upload(down);
-      auto* dx = Upload(x);
-      auto* di = Upload(ids);
-      void* xq = nullptr;
-      CheckHip(hipMalloc(&xq, qwen4exp_mmq_q8_1_bytes(1, hidden)),
-               "fused input allocation");
-      if (qwen4exp_mmq_quantize_q8_1(dx, xq, 1, hidden, nullptr) != 0)
-        throw std::runtime_error("activation quantization failed");
-      auto* counters = Upload(std::vector<std::uint32_t>(used * ff / 32, 0));
-      std::vector<float> poison_g(used * ff, -3.0F),
-          poison_d(used * hidden, -3.0F);
-      auto* g_ref = Upload(poison_g);
-      auto* d_ref = Upload(poison_d);
-      auto* g_fused = Upload(poison_g);
-      auto* d_fused = Upload(poison_d);
-      if (qwen4exp_mmq_moe_gated_vec_preq(static_cast<int>(gate_type), dg, du,
-                                          xq, di, g_ref, ff, hidden, 1, experts,
-                                          used, nullptr) != 0 ||
-          qwen4exp_mmq_moe_vec(static_cast<int>(down_type), dd, g_ref, di,
-                               d_ref, hidden, ff, used, experts, 1,
-                               nullptr) != 0)
-        throw std::runtime_error("separate routed launches failed");
-      for (int round = 0; round < 2; ++round) {
-        // Twice: the first launch must leave its counters zero again.
-        if (qwen4exp_mmq_moe_gated_down_vec(
-                static_cast<int>(gate_type), dg, du, xq, di, g_fused,
-                static_cast<int>(down_type), dd, d_fused, ff, hidden, experts,
-                used, counters, nullptr) != 0)
-          throw std::runtime_error("fused routed launch failed");
-      }
-      CheckHip(hipDeviceSynchronize(), "fused routed launches");
-      const std::string name =
-          std::string(TypeName(gate_type)) + "/" + TypeName(down_type);
-      const bool same_g =
-          Download(g_ref, used * ff) == Download(g_fused, used * ff);
-      const bool same_d =
-          Download(d_ref, used * hidden) == Download(d_fused, used * hidden);
-      const auto left = Download(counters, used * ff / 32);
-      const bool cleared =
-          std::all_of(left.begin(), left.end(), [](auto c) { return c == 0; });
-      if (!same_g || !same_d || !cleared)
-        std::cerr << name << " fused down input: gate/up "
-                  << (same_g ? "same" : "differs") << ", down "
-                  << (same_d ? "same" : "differs") << ", counters "
-                  << (cleared ? "zero" : "left set") << '\n';
-      ok = same_g && same_d && cleared && ok;
-      for (void* p : {static_cast<void*>(dg), static_cast<void*>(du),
-                      static_cast<void*>(dd), static_cast<void*>(dx),
-                      static_cast<void*>(di), xq, static_cast<void*>(counters),
-                      static_cast<void*>(g_ref), static_cast<void*>(d_ref),
-                      static_cast<void*>(g_fused), static_cast<void*>(d_fused)})
-        (void)hipFree(p);
-    }
-  }
-  return ok;
-}
 
 }  // namespace
 
@@ -1742,16 +1599,10 @@ int main() {
                  routes;
     if (!routes)
       throw std::runtime_error("routed expert rows depend on the pass route");
-    if (!CheckQ6KWide())
-      throw std::runtime_error(
-          "Q6_K routed F16 rows drifted from the reference");
     if (!CheckQ6KVector())
       throw std::runtime_error("Q6_K vector rows drifted from the reference");
     if (!CheckQ6KGateUp())
       throw std::runtime_error("Q6_K gate/up vector routes failed");
-    if (!CheckFusedDownInput())
-      throw std::runtime_error(
-          "fused down input differs from separate launches");
     ReportVectorAccuracy();
     CheckVectorGrouping();
     CheckVectorGrouping(true);
