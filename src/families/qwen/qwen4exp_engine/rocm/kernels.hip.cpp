@@ -1337,11 +1337,11 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      float* inject_out, const void* inject_w,
                      WeightType inject_type, std::uint32_t norm_stride,
                      std::uint16_t* res16, bool res16_in) {
-  return HcCombineMoeLaunch(
-      res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
-      inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
-      prior_out, prior_w, inject_out, inject_w, inject_type, norm_stride,
-      res16, res16_in);
+  return HcCombineMoeLaunch(res, expert_out, weights, shared_out, gate,
+                            gate_stride, used, inject, inject_parts, gamma, xn,
+                            xn_q8, n_tokens, hidden, streams, eps, stream,
+                            prior_out, prior_w, inject_out, inject_w,
+                            inject_type, norm_stride, res16, res16_in);
 }
 
 /// res[t][s][i] += block_out[t][i] * w[t][s], the update a deferring

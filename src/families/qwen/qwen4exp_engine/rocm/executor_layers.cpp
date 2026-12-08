@@ -686,12 +686,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // The FFN combine that follows rereads this block output (42 MB at
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
-    res_deferred_ = HcCombineF16(
-        res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half, xn_q8t,
-        n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
-        defer_now ? s_.hc_defer_w : nullptr, s_.inject,
-        defer_now ? fused_inject : nullptr, inject_type, norm_stride,
-        read16 ? s_.res16 : nullptr);
+    res_deferred_ =
+        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
+                     s_.xn_half, xn_q8t, n_tokens, c.hidden_size, c.hc_count,
+                     c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
+                     s_.inject, defer_now ? fused_inject : nullptr, inject_type,
+                     norm_stride, read16 ? s_.res16 : nullptr);
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
