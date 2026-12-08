@@ -356,6 +356,13 @@ vendored code is re-imported (see "Vendored-code obligations").
   down-projection activation quantization (`quantize_mmq_q8_1_silu`),
   which avoids an extra F32 round trip. The combine's square-sum uses one
   pinned `__fmaf_rn` chain in both the deferred and separate paths.
+- Wide prefill passes of a model whose traits enable `bf16_prefill_residual`
+  keep the hyper-connection residual as BF16 between their combines
+  (`s_.res16`): the combines read and write those rows (`LoadRes4`/
+  `StoreRes4`) and every other reader expands them to F32 first
+  (`EnsureRes32`; the last layer, the PLE layer, pass hooks, a non-normed
+  mixer read and the F32-rows routed MoE epilogue). A model with the trait
+  disabled keeps the F32 residual and the float instantiations.
 - Q2_0 is wired end to end inside the vendored layer (recorded in
   `VENDOR.md`): `block_q2_0` and `QK2_0`/`QI2_0`/`QR2_0` in
   `ggml-common.h`; `vec_dot_q2_0_q8_1`, which decodes 2-bit groups per lane
@@ -1013,8 +1020,9 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
   drafts, `mtp` = real draft execution).
 - iq4-xs verification covers AR and MTP, session replay, in-pass checkpoints,
   the reference probe and `pp2048/tg128` at depths 0 and 32768.
-- The stage-seam test passes for iq3-xxs, q4 and iq4-xs, including tagged
-  routing and the F32 input supplied to custom stages.
+- The stage-seam test passes for iq3-xxs and q4, including tagged routing,
+  the F32 input supplied to custom stages and the reduce-output seam; the
+  reduce-output seam diverges for iq4-xs from the third decode step.
 - For a 426-token q4 prompt and a fixed two-token continuation, both complete
   logit rows match the control model byte for byte. Broader output parity
   remains unqualified.
