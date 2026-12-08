@@ -1405,8 +1405,8 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
       if (res16 != nullptr) {
         // A deferring combine reads the BF16 residual and leaves it as is.
         auto* rows = const_cast<std::uint16_t*>(res16);
-        const bool inject = inject_w != nullptr && gamma != nullptr;
-        if (inject) {
+        const bool write_inject = inject_w != nullptr && gamma != nullptr;
+        if (write_inject) {
           const auto combine =
               inject_type == WeightType::kBF16
                   ? (strided ? HcCombineVec4Kernel<__half, true, true,
