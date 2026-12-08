@@ -730,7 +730,15 @@ struct Uploader {
   }
 
   DeviceMixer Mixer(const HcMixer& m) {
-    return {Copy(m.norm), Copy(m.down), Copy(m.up), CopyF32(m.inject)};
+    // Q5_K / Q6_K (the model file's MTP block) are re-encoded as Q8_0, the
+    // format the fused mixer paths read. BF16 stays as stored for the GSQ-RCO
+    // mixer routes.
+    const auto dense = [&](const TensorRef& t) {
+      return t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K
+                 ? CopyAsQ8_0(t)
+                 : Copy(t);
+    };
+    return {Copy(m.norm), dense(m.down), dense(m.up), CopyF32(m.inject)};
   }
 
   /// BF16 projections HalfProjection uploads: plain tensors of one width.
@@ -840,7 +848,7 @@ struct Uploader {
     if (q8_token_embd && w.token_embd.type == core::GgmlType::kBF16 &&
         w.token_embd.experts == 1 && w.token_embd.cols % 32 == 0)
       u.q8_token_embd = CopyAsQ8_0(w.token_embd, /*bf16=*/true);
-    u.token_embd = Copy(w.token_embd);
+    u.token_embd = CopyAsQ8_0(w.token_embd);
     u.output =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data
             ? u.token_embd
@@ -1080,27 +1088,6 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
     qx::WeightSource* source, std::string* error_msg, bool q8_token_embd) {
-  // Dense projections (including the LM head) take Q6_K through the adapter,
-  // and the routed adapter has Q6_K MMVQ/MMQ/gated cases. Rejecting token_embd
-  // and routed experts here is deliberate: no supported mix stores Q6_K in
-  // those roles, and their expert paths are untested. Reject before
-  // allocating device weights.
-  const auto supported = [&](const TensorRef& t) {
-    if (t.type != core::GgmlType::kQ6_K)
-      return true;
-    if (error_msg != nullptr)
-      *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
-    return false;
-  };
-  const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
-  };
-  if (!supported(w.token_embd) ||
-      !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
-      (mtp != nullptr && !layer_supported(mtp->block))) {
-    return nullptr;
-  }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   m->trunk_heads_ = MixerHeads::All(w.config);

@@ -148,8 +148,10 @@ struct Binder {
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                              GgmlType::kF32};
+    // Q5_K / Q6_K (the model file's own MTP block) are re-encoded as Q8_0 at
+    // upload.
+    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                              GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     // Newer converters write [down | inject] as one weight, since both read
     // the same normalized streams.
@@ -165,7 +167,8 @@ struct Binder {
           Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_types);
       if (with_inject) {
         m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
+                        GgmlType::kBF16});
       }
     }
     m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
@@ -324,9 +327,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto embd = {GgmlType::kQ8_0, GgmlType::kIQ3_S, GgmlType::kIQ4_XS,
-                     GgmlType::kQ6_K, GgmlType::kBF16,  GgmlType::kF16,
-                     GgmlType::kF32};
+  const auto embd = {GgmlType::kQ8_0,   GgmlType::kIQ4_NL, GgmlType::kIQ3_S,
+                     GgmlType::kIQ4_XS, GgmlType::kQ6_K,   GgmlType::kBF16,
+                     GgmlType::kF16,    GgmlType::kF32};
   const auto output = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K,
                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
 
