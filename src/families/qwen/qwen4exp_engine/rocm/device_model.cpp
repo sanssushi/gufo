@@ -1406,18 +1406,18 @@ struct Uploader {
       return d;
     }
     const auto geometry = config->MatchGeometry();
-    const bool keep_stored = geometry && !HcMixTakesC12(*geometry);
-    // The fast mixer paths read Q8_0: the single-launch decode mixer
-    // (FusedMixer) and the wide prefill route (W8A8 down, fused HC
-    // projection). On Qwen4 geometries Q5_K / Q6_K (the model file's MTP
-    // block) and BF16 (where KeepsMixer does not apply) are re-encoded to it.
-    // GSQ-RCO's BF16 mixers stay in the stored format for the BF16 HC routes.
+    const bool requant_bf16 = !geometry || HcMixTakesC12(*geometry);
+    // Q5_K / Q6_K (the model file's MTP block) are re-encoded as Q8_0, the
+    // format the fused mixer paths read. BF16 stays as stored for the GSQ-RCO
+    // mixer routes; Qwen4 geometries re-encode it when KeepsMixer does not
+    // apply (the llama.cpp Q8_0 conversion keeps BF16 mixers among Q8_0
+    // projections).
     const auto dense = [&](const TensorRef& t) {
-      return !keep_stored && (t.type == core::GgmlType::kQ5_K ||
-                              t.type == core::GgmlType::kQ6_K ||
-                              t.type == core::GgmlType::kBF16)
-                 ? CopyAsQ8_0(t, /*bf16=*/true)
-                 : Copy(t);
+      if (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K)
+        return CopyAsQ8_0(t);
+      if (t.type == core::GgmlType::kBF16 && requant_bf16)
+        return CopyAsQ8_0(t, /*bf16=*/true);
+      return Copy(t);
     };
     d.down = dense(m.down);
     d.up = dense(m.up);

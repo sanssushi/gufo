@@ -161,8 +161,10 @@ struct Binder {
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                              GgmlType::kF32};
+    // Q5_K / Q6_K (the model file's own MTP block) are re-encoded as Q8_0 at
+    // upload.
+    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                              GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     // Newer converters write [down | inject] as one weight, since both read
     // the same normalized streams.
@@ -178,7 +180,8 @@ struct Binder {
           Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_types);
       if (with_inject) {
         m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
+                        GgmlType::kBF16});
       }
     }
     m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
@@ -199,18 +202,20 @@ struct Binder {
                         GgmlType::kQ4_K,   GgmlType::kIQ4_XS, GgmlType::kIQ3_S,
                         GgmlType::kIQ4_NL, GgmlType::kQ2_0,   GgmlType::kBF16,
                         GgmlType::kF16,    GgmlType::kF32};
+    // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
+    // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {
-        GgmlType::kQ4_K,  GgmlType::kQ5_K,    GgmlType::kQ6_K,
-        GgmlType::kQ5_1,  GgmlType::kQ8_0,    GgmlType::kIQ4_NL,
-        GgmlType::kQ2_0,  GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
-        GgmlType::kIQ2_S, GgmlType::kIQ3_XXS, GgmlType::kIQ3_S,
-        GgmlType::kIQ4_XS};
-    const auto down_experts = {
         GgmlType::kQ4_K,   GgmlType::kQ5_K,  GgmlType::kQ6_K,
-        GgmlType::kQ5_0,   GgmlType::kQ5_1,  GgmlType::kQ8_0,
+        GgmlType::kQ5_1,   GgmlType::kQ8_0,  GgmlType::kBF16,
         GgmlType::kIQ4_NL, GgmlType::kQ2_0,  GgmlType::kIQ2_XXS,
         GgmlType::kIQ2_XS, GgmlType::kIQ2_S, GgmlType::kIQ3_XXS,
         GgmlType::kIQ3_S,  GgmlType::kIQ4_XS};
+    const auto down_experts = {
+        GgmlType::kQ4_K,    GgmlType::kQ5_K,   GgmlType::kQ6_K,
+        GgmlType::kQ5_0,    GgmlType::kQ5_1,   GgmlType::kQ8_0,
+        GgmlType::kBF16,    GgmlType::kIQ4_NL, GgmlType::kQ2_0,
+        GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS, GgmlType::kIQ2_S,
+        GgmlType::kIQ3_XXS, GgmlType::kIQ3_S,  GgmlType::kIQ4_XS};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -352,9 +357,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.config = *config;
   w.hadamard_folded = HasHadamardMetadata(reader);
   const Config& c = w.config;
-  const auto embd = {GgmlType::kQ8_0, GgmlType::kIQ3_S, GgmlType::kIQ4_XS,
-                     GgmlType::kQ6_K, GgmlType::kBF16,  GgmlType::kF16,
-                     GgmlType::kF32};
+  const auto embd = {GgmlType::kQ8_0,   GgmlType::kIQ4_NL, GgmlType::kIQ3_S,
+                     GgmlType::kIQ4_XS, GgmlType::kQ6_K,   GgmlType::kBF16,
+                     GgmlType::kF16,    GgmlType::kF32};
   const auto output = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K,
                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
 
