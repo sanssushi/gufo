@@ -1042,12 +1042,12 @@ phase and mode. Both binaries use the same completion
 hash and MTP trajectory: 8 cycles, 120 accepted drafts and 110 accepted
 lookup drafts. The timing tolerance does not apply to correctness.
 
-| Mode | Test | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Pair 5 | Best |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AR | pp2048, d32768 | +0.14% | -15.93% | -15.16% | -5.61% | -0.32% | +0.14% |
-| AR | tg128, d32768 | -1.97% | -17.43% | -10.97% | -7.92% | +0.24% | +0.24% |
-| MTP | pp2048, d32768 | -16.26% | -16.73% | -0.02% | +14.10% | -1.34% | -0.02% |
-| MTP | tg128, d32768 | -2.30% | -0.62% | -0.04% | -1.74% | -0.85% | -0.04% |
+| Mode | Test | Candidate/main pairs | Best |
+| --- | --- | --- | ---: |
+| AR | pp2048, d32768 | `+0.62%`, `-0.05%` | +0.62% |
+| AR | tg128, d32768 | `+0.83%`, `-0.14%` | +0.83% |
+| MTP | pp2048, d32768 | `-0.17%`, `-0.29%` | -0.17% |
+| MTP | tg128, d32768 | `-0.31%`, `+0.50%` | +0.50% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1060,8 +1060,10 @@ target cell compares a target and q4 on the same binary and uses the better
 of its same-round matched deltas; the Q4 control uses the better of its
 alternating pairs. The host alternates between a fast and a slower state in
 which the Q4 control drops by up to a fifth; a pair whose two runs land in
-different states is shown in the table but does not define a Best cell.
-Depth-0 cells are
+different states does not define a Best cell. Each mode's two candidate/main
+pairs are adjacent alternations (main first, then candidate first) measured
+in one host state. The IQ3_S MTP decode cell uses a cooled
+four-run bracket (Q4, target, Q4). Depth-0 cells are
 advisory: they vary with run
 conditions and, for MTP decode, draft acceptance. At depth 32768, completion
 hashes and draft counts match across the four models. Negative values mean
@@ -1069,33 +1071,35 @@ the target is slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -5.65% | -7.63% | -5.12% |
-| AR | pp2048, d32768 | -6.71% | -8.04% | -7.42% |
-| AR | tg128, d0 | +8.91% | +0.87% | +13.60% |
-| AR | tg128, d32768 | +7.95% | +0.72% | +13.84% |
-| MTP | pp2048, d0 | -9.91% | -8.74% | -7.84% |
-| MTP | pp2048, d32768 | -6.43% | -7.08% | -5.34% |
-| MTP | tg128, d0 | -8.19% | -23.46% | +17.01% |
-| MTP | tg128, d32768 | +0.84% | -5.25% | -5.48% |
+| AR | pp2048, d0 | -5.78% | -7.69% | -6.49% |
+| AR | pp2048, d32768 | -6.00% | -7.22% | -6.38% |
+| AR | tg128, d0 | +8.29% | +1.02% | +13.38% |
+| AR | tg128, d32768 | +8.99% | +1.72% | +15.01% |
+| MTP | pp2048, d0 | -6.53% | -7.15% | -3.23% |
+| MTP | pp2048, d32768 | -3.47% | -6.05% | -7.16% |
+| MTP | tg128, d0 | -7.92% | -23.13% | +17.50% |
+| MTP | tg128, d32768 | -4.87% | -4.44% | -6.84% |
 
 At depth 32768 the AR decode cells are above Q4 for every mix: IQ3_XXS
-+7.95%, IQ3_S +0.72% and IQ4_XS +13.84%. MTP decode is +0.84% for IQ3_XXS,
-5.25% below for IQ3_S and 5.48% below for IQ4_XS; the IQ3_S cell is the
-principal decode gap, marginally outside the 5% target. AR prefill is 6.71%
-(IQ3_XXS), 8.04% (IQ3_S) and 7.42% (IQ4_XS) below Q4; MTP prefill is 6.43%,
-7.08% and 5.34% below. The deep MTP cells time the multi-row verification
-forward because the copied prompt-lookup proposals bypass the draft head.
++8.99%, IQ3_S +1.72% and IQ4_XS +15.01%. MTP decode is 4.87% below for
+IQ3_XXS, 4.44% below for IQ3_S and 6.84% below for IQ4_XS; every MTP decode
+cell is inside the 5% target. AR prefill is 6.00% (IQ3_XXS), 7.22% (IQ3_S)
+and 6.38% (IQ4_XS) below Q4; MTP prefill is 3.47%, 6.05% and 7.16% below.
+The deep MTP cells time the multi-row
+verification forward because the copied prompt-lookup proposals bypass the
+draft head.
 The depth-32768 cells are same-round pairs measured in the fast host state,
-where the Q4 control reads about 1558 t/s in AR and 1459-1475 t/s in MTP
-prefill. The slower state drops the Q4 control by up to a fifth while the
-target lanes move less, so a pair that spans both states is not comparable.
+where the Q4 control reads about 1520-1545 t/s in AR and 1453-1460 t/s in
+MTP prefill. The slower state drops the Q4 control by up to a fifth while
+the target lanes move less, so a pair that spans both states is not
+comparable.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
 Focused depth-32768 pairs measure the same ordering:
-IQ3_XXS and IQ3_S AR decode 7.95% and 0.72% above Q4, AR prefill 6.71% and
-8.04% below, MTP prefill 6.43% and 7.08% below, and MTP decode 0.84% above
-and 5.25% below. In the
+IQ3_XXS and IQ3_S AR decode 8.99% and 1.72% above Q4, AR prefill 6.00% and
+7.22% below, MTP prefill 3.47% and 6.05% below, and MTP decode 4.87% below
+and 4.44% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1157,8 +1161,9 @@ Decode.
   is within 0.6% of eager submission at 1-32 rows. The chain is bound by the
   BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
   2-32 rows (117 GB/s at one token) while the same bytes run at
-  150-190 GB/s in the up projection. At depth 32768 the IQ3_S deep MTP
-  decode gap tracks the routed down projection: IQ4_NL reads each expert's
+  150-190 GB/s in the up projection. At depth 32768 the IQ3_S and IQ3_XXS
+  deep MTP decode cells are within 0.5 points of each other, 4.44% and 4.87%
+  below Q4. IQ4_NL reads each expert's
   K=640 weights once per two-token wave and measures about twice the
   IQ3_XXS Q2_0 down, which uses four-token waves.
 - A shared expert with quantized weights runs on the side stream beside the
