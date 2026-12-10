@@ -650,7 +650,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // the same producer-written F16 rows as the Q8_0 stacks' F16 route. A
     // linear layer whose mixed read is a drafter feature keeps its F32 copy.
     const bool half_only =
-WideProjections(n) && n <= options_.max_batch &&
+        WideProjections(n) && n <= options_.max_batch &&
         ((l.linear && !(options_.dflash2_mixed && DflashLayer(il)) &&
           DenseF16Route(l.ssm_in, n) &&
           l.ssm_alpha_beta.type == GgmlType::kF16 &&

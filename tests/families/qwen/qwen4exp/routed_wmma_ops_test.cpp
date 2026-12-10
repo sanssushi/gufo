@@ -1579,7 +1579,6 @@ bool CheckQ6KGateUp() {
   return ok;
 }
 
-
 }  // namespace
 
 int main() {

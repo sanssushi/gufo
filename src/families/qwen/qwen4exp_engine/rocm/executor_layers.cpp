@@ -1452,7 +1452,7 @@ bool Executor::DefaultAttention(
     const bool quant_projection = KQuantWmmaType(l.attn_qkv.type) &&
                                   l.attn_qkv.cols <= model_->max_half_cols();
     const bool fused_projection =
-!projections_ready && WideProjections(n_tokens) &&
+        !projections_ready && WideProjections(n_tokens) &&
         n_tokens <= options_.max_batch &&
         (f16_projection || quant_projection) &&
         l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
