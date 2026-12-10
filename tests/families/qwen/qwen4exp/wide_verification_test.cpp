@@ -923,9 +923,11 @@ void CheckQ6KUploadAndExecution() {
   auto model = rocm::DeviceModel::Upload(w, nullptr, source, &error);
   if (!model)
     Throw("Q6_K DeviceModel::Upload", error);
-  if (model->layers()[0].ple_key.type != gufo::core::GgmlType::kQ8_0 ||
-      model->layers()[0].ple_value.type != gufo::core::GgmlType::kQ8_0)
-    throw std::runtime_error("Q6_K ple_key/ple_value were not re-encoded Q8_0");
+  // The dense K-quant routes decode Q6_K natively (GSQ-RCO stores most dense
+  // tensors in Q6_K/Q5_K), so the PLE rows stay as stored.
+  if (model->layers()[0].ple_key.type != gufo::core::GgmlType::kQ6_K ||
+      model->layers()[0].ple_value.type != gufo::core::GgmlType::kQ6_K)
+    throw std::runtime_error("Q6_K ple_key/ple_value did not stay Q6_K");
   if (model->layers()[0].ffn_gate_exps.type != gufo::core::GgmlType::kQ6_K ||
       model->layers()[0].ffn_up_exps.type != gufo::core::GgmlType::kQ6_K ||
       model->layers()[0].ffn_down_exps.type != gufo::core::GgmlType::kQ6_K)
