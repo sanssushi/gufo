@@ -200,9 +200,10 @@ bool Executor::HalfRowsGemm(const DeviceTensor& w, const float* x, float* out,
 
 bool Executor::DenseF16Route(const DeviceTensor& w,
                              std::uint32_t n_tokens) const {
-  return w.type == GgmlType::kQ8_0 && MatrixRows(n_tokens) &&
-         w.rows >= kDenseF16MinRows && w.cols <= kDenseF16MaxCols &&
-         w.cols <= model_->max_half_cols();
+  return MatrixRows(n_tokens) && w.cols <= model_->max_half_cols() &&
+         (w.f16_projection ||
+          (w.type == GgmlType::kQ8_0 && w.rows >= kDenseF16MinRows &&
+           w.cols <= kDenseF16MaxCols));
 }
 
 bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,

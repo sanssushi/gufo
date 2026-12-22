@@ -1413,11 +1413,9 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   const auto& layers = model_->layers();
   // Only quantized shared-expert sets and 12.25-bit copies overlap decode
   // (see Moe).
-  if (std::none_of(layers.begin(), layers.end(),
-                   [this](const DeviceLayer& l) {
-                     return SharedExpertOnSideStream(l) ||
-                            SharedExpertOverlaps(l, 1);
-                   }))
+  if (std::none_of(layers.begin(), layers.end(), [this](const DeviceLayer& l) {
+        return SharedExpertOnSideStream(l) || SharedExpertOverlaps(l, 1);
+      }))
     return true;
   // One decode row through every layer: the weights stream from memory as
   // they do in decode instead of being reread from cache.
