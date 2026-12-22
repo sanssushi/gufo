@@ -1162,18 +1162,17 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   // projections. If a wider top-k exceeds the slot limit, keep the full
   // router and shared expert but use the MoeExperts loop below for the
   // private projections.
-  const bool vec_experts =
-      l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-      l.ffn_up_exps.rows == l.ffn_gate_exps.rows &&
-      l.ffn_up_exps.cols == l.ffn_gate_exps.cols &&
-      l.ffn_up_exps.experts == l.ffn_gate_exps.experts &&
-      qwen4exp_mmq_moe_gated_batch_type(
-          static_cast<int>(l.ffn_gate_exps.type)) != 0 &&
-      c.num_experts_used <= 32 && rows <= kDecodeRows * kBatchSessions;
+  const bool vec_experts = l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+                           l.ffn_up_exps.rows == l.ffn_gate_exps.rows &&
+                           l.ffn_up_exps.cols == l.ffn_gate_exps.cols &&
+                           l.ffn_up_exps.experts == l.ffn_gate_exps.experts &&
+                           qwen4exp_mmq_moe_gated_batch_type(
+                               static_cast<int>(l.ffn_gate_exps.type)) != 0 &&
+                           c.num_experts_used <= 32 &&
+                           rows <= kDecodeRows * kBatchSessions;
   const bool route_batch =
-      vec_experts &&
-      (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
-       l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
+      vec_experts && (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
+                      l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
       rows <= kRouteRows &&
       rows * c.num_experts_used <= kRouterBatchSlots;
   const bool routed =

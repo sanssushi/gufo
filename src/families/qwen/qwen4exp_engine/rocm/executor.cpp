@@ -2371,8 +2371,6 @@ bool Executor::QuantizeFor(std::initializer_list<const DeviceTensor*> consumers,
                            std::string* error_msg) const {
   std::size_t q8_consumers = 0;
   for (const DeviceTensor* w : consumers) {
-  std::size_t q8_consumers = 0;
-  for (const DeviceTensor* w : consumers) {
     if (Q8DenseType(w->type)) {
       ++q8_consumers;
     }
@@ -2394,4 +2392,5 @@ bool Executor::IsCopiedQ4DraftHead(const DeviceTensor& w) const {
          w.data == model_->draft_output().data &&
          w.data != model_->draft_source().data;
 }
+
 }  // namespace gufo::models::qwen4exp::rocm
