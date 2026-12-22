@@ -1911,11 +1911,10 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   // quantized output projection accepts the same pitch on its wide
   // [2560,6144] shape.
   const std::uint32_t half_stride =
-      half_output && !lora
-          ? static_cast<std::uint32_t>(DenseF16PaddedStride(
-                n_tokens, l.ssm_out.rows, l.ssm_out.cols))
+      half_output && !lora ? static_cast<std::uint32_t>(DenseF16PaddedStride(
+                                 n_tokens, l.ssm_out.rows, l.ssm_out.cols))
       : quant_half && !lora && l.ssm_out.rows == c.hidden_size &&
-                l.ssm_out.cols == c.SsmValueDim() && n_tokens >= 1024
+              l.ssm_out.cols == c.SsmValueDim() && n_tokens >= 1024
           ? l.ssm_out.cols + 32
           : 0U;
   // A decode batch's output projection reads the epilogue's Q8_1 rows;

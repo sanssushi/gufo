@@ -911,10 +911,10 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    return FinishStack(ptr, size, type,
-                       quantized &&
-                           !(type == core::GgmlType::kQ8_0 && expand_q8),
-                       (*parts.begin())->cols, rows);
+    return FinishStack(
+        ptr, size, type,
+        quantized && !(type == core::GgmlType::kQ8_0 && expand_q8),
+        (*parts.begin())->cols, rows);
   }
 
   /// The tail of a stack whose `rows` rows of `cols` were copied to `ptr`
