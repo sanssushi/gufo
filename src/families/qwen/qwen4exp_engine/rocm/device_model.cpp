@@ -245,9 +245,9 @@ struct Uploader {
       return {};
     if (t.format_state != nullptr)
       return CopyFormat(t, hint);
-    // The dense kernels decode neither Q6_K nor Q5_K (the model file's MTP
-    // block), and the routed ones do not decode BF16 (UD-Q8_K_XL's MTP
-    // block); re-encode those as Q8_0. Routed experts keep Q6_K.
+    // Routed experts do not decode BF16 (UD-Q8_K_XL's MTP block ships them);
+    // re-encode them as Q8_0. Dense Q6_K/Q5_K projections stay in their
+    // stored formats for the dense K-quant routes.
     if (t.type == core::GgmlType::kBF16 && t.experts > 1) {
       if (t.cols % 32 != 0) {
         Fail(std::string(t.name) + ": BF16 experts need whole 32-wide blocks");
@@ -255,9 +255,6 @@ struct Uploader {
       }
       return CopyAsQ8_0(t, /*bf16=*/true);
     }
-    if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K) &&
-        t.experts == 1)
-      return CopyAsQ8_0(t);
     DeviceTensor d = Copy(t);
     // Wide BF16 projections (the PLE key and value rows) also keep a
     // 12.25-bit copy for decode rows (SmallGemmC12, BF16 products).
