@@ -1381,9 +1381,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     }
     gated_ready_ = ready;
     down_ready_ = ready && q8_down;
-    const bool ok = MoeExperts(l, x + std::size_t{r} * c.hidden_size,
-                               out + std::size_t{r} * c.hidden_size, chunk,
-                               error);
+    const bool ok =
+        MoeExperts(l, x + std::size_t{r} * c.hidden_size,
+                   out + std::size_t{r} * c.hidden_size, chunk, error);
     gated_ready_ = false;
     down_ready_ = false;
     UseScratch(base);
