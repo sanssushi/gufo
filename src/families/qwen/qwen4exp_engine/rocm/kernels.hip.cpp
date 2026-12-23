@@ -1117,9 +1117,8 @@ void HcMixEpilogueVec4(const float* xn, const float* gate, const void* inject_w,
     return;
   }
   hipLaunchKernelGGL((HcMixEpilogueVec4Kernel<float, false>),
-                     dim3(HcInjectPartsVec4(hidden), n_tokens),
-                     dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
-                     inject, hidden);
+                     dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
+                     0, stream, xn, gate, inject_w, mixed, inject, hidden);
 }
 
 void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
