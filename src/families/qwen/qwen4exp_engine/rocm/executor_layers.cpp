@@ -2525,8 +2525,7 @@ bool Executor::DefaultAttention(
   if (merge_gate ||
       (project_output && split && Q8DenseType(l.attn_out.type) &&
        l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
-       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1,
-                      stream_))) {
+       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_))) {
     return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
                  error_msg);
   }
@@ -2758,12 +2757,11 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // calibrated per model in Create.
   const bool shared_rows =
       l.shexp_gate.cols == c.hidden_size && l.shexp_up.cols == c.hidden_size;
-  const bool overlap =
-      (!last_only || n_tokens == 2) &&
-      ((ExpertMatrixRows(n_tokens) &&
-        ((shared_side && shared_rows) || c12_overlap)) ||
-       (decode_overlap_ && n_tokens <= kVecBatch &&
-        (shared_side || c12_overlap)));
+  const bool overlap = (!last_only || n_tokens == 2) &&
+                       ((ExpertMatrixRows(n_tokens) &&
+                         ((shared_side && shared_rows) || c12_overlap)) ||
+                        (decode_overlap_ && n_tokens <= kVecBatch &&
+                         (shared_side || c12_overlap)));
   const ext::qwen::qwen4exp::MoeRouting routing{
       s_.ids,
       s_.weights,
