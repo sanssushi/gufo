@@ -168,7 +168,7 @@ Facts that shape the implementation:
 - `DescribeQwenGemmFormat` lists these types and sets `block_elements`
   for the quantized-only group, so enabling a format directly cannot hit
   `kMisalignedQuantK` through a missing block size.
-- `tests/core/ggml_dequant_test.cpp` covers hand-built blocks, row-size
+- `tests/runtime/quant/ggml_dequant_test.cpp` covers hand-built blocks, row-size
   rules and test vectors that distinguish correct decoding from plausible
   mistakes (IQ2_S high grid bits in `qh`, the two IQ3_XXS grid halves, sign
   indices beyond 0 and 1). With `GUFO_GSQ_MODEL` set, it also checks rows
@@ -177,7 +177,7 @@ Facts that shape the implementation:
 
 ## Loader and upload checks
 
-`src/models/qwen38_flash_next/weights.cpp`:
+`src/families/qwen/qwen4exp_model/weights.cpp`:
 
 - `FormatOf` maps each type to its block geometry (elements and bytes):
   Q5_0 {32,22}, Q2_0 {64,18}, IQ2_XXS {256,66}, IQ2_XS {256,74}, IQ2_S {256,82},
@@ -214,7 +214,7 @@ Facts that shape the implementation:
 - Weight uploads include a zeroed `kTailMargin` tail. The wide MMQ path
   reads whole 256-element k-iterations past the end of short rows; an
   uninitialized tail can poison the accumulator (0 × inf) and make
-  `qfn_mmq_sanitize_f32` zero whole rows. Test uploads must include the
+  `qwen4exp_mmq_sanitize_f32` zero whole rows. Test uploads must include the
   zeroed tail too.
 - `qwen38_flash_next.weights` checks each role's accepted types and that
   disallowed types are rejected.
@@ -224,13 +224,15 @@ Facts that shape the implementation:
 
 ## GPU execution paths
 
-Kernel sources are under `src/models/qwen38_flash_next/kernels/rocm/`:
-`mmq/` holds the vendored llama.cpp MMQ code and the gufo-owned adapter;
-`kernels.hip.cpp` holds shared GEMV/GEMM kernels. Vendored policy:
-`mmq.hpp`, `ggml-common.h` and the other vendored files stay at or near
-zero diff; gufo owns `qfn_mmq.h`/`qfn_mmq.hip.cpp`, `executor.cpp`,
-`weights.cpp` and `core/quant`. Every local addition to a vendored file is
-recorded in `kernels/rocm/mmq/VENDOR.md` as something to re-apply when the
+Kernel sources are under `src/families/qwen/qwen4exp_engine/rocm/`,
+and the gufo-owned adapter plus vendored llama.cpp MMQ code are under
+`src/families/qwen/qwen4exp_mmq/`; `kernels.hip.cpp` holds shared
+GEMV/GEMM kernels. Vendored policy: `mmq.hpp`, `ggml-common.h` and the
+other vendored files stay at or near zero diff; gufo owns
+`qwen4exp_mmq.h`/`qwen4exp_mmq.hip.cpp`, `executor.cpp`,
+`src/families/qwen/qwen4exp_model/weights.cpp` and `core/quant`. Every
+local addition to a vendored file is recorded in
+`src/families/qwen/qwen4exp_mmq/VENDOR.md` as something to re-apply when the
 vendored code is re-imported (see "Vendored-code obligations").
 
 ### Routed experts (MoE): the main compute path
@@ -240,16 +242,16 @@ vendored code is re-imported (see "Vendored-code obligations").
   use IQ4_NL, Q2_0 or Q5_0 (plus Q5_K, Q5_1 and Q8_0).
 - Small batches (up to 8 rows) use MMVQ. `moe_vector_projection` covers every
   routed format; its supported set is the set defined by
-  `qfn_mmq_moe_gated_type`, plus Q5_0 and Q5_1. The fused SwiGLU gated vector path in
+  `qwen4exp_mmq_moe_gated_type`, plus Q5_0 and Q5_1. The fused SwiGLU gated vector path in
   `mmvq.hip.cpp` excludes Q5_0 and Q5_1 and handles up to
   eight rows, apart from the formats that take the grouped batch below. For a
   group's shared expert, the grouped gated kernel decodes a weight fragment
   once per row and K block, then reuses it for every token in the group.
   `Q4MoeFragment` handles Q4_K;
   `IqMoeFragment` handles IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S
-  (`vecdotq.hpp`). `qfn_mmq_moe_gated_type`
+  (`vecdotq.hpp`). `qwen4exp_mmq_moe_gated_type`
   is the single definition of the gated-format set (in the adapter, exported
-  through `qfn_mmq.h`); the executor's `GatedMoeType` delegates to it, so the
+  through `qwen4exp_mmq.h`); the executor's `GatedMoeType` delegates to it, so the
   two sets cannot differ.
 - A verification batch wider than eight rows groups its rows by expert.
   The device-side lists hold groups of up to eight tokens sharing one expert,
@@ -263,8 +265,8 @@ vendored code is re-imported (see "Vendored-code obligations").
   per row and K block and apply it to every token of the group; IQ4_XS
   applies its vector dot product per token. Groups with one active token
   take a separate single-token launch, and the two launches cover disjoint
-  parts of the list. `qfn_mmq_moe_gated_batch_type`, exported through
-   `qfn_mmq.h`, is the single definition of the grouped formats. The grouped
+  parts of the list. `qwen4exp_mmq_moe_gated_batch_type`, exported through
+   `qwen4exp_mmq.h`, is the single definition of the grouped formats. The grouped
    route covers nine to 64 rows; a shorter batch keeps the eight-row grouped
    vector waves, and every other gated format keeps them at every width.
    At three to eight rows, the Q4_K anchor lists use up to 40 block rows per
@@ -293,9 +295,9 @@ vendored code is re-imported (see "Vendored-code obligations").
   or fewer slot rows, single-row calls and other formats keep their row-tile
   plans.
 - Wide batches also use MMQ: `mul_mat_q_case` instantiations plus the
-  type-generic `qfn_mmq_moe_raw` and `qfn_mmq_moe_pair_unique` in
-  `qfn_mmq.hip.cpp`. The routed tile width comes from
-  `qfn_mmq_routed_tile_cols_for_counts`; `kPanel 32` is the measured
+  type-generic `qwen4exp_mmq_moe_raw` and `qwen4exp_mmq_moe_pair_unique` in
+  `qwen4exp_mmq.hip.cpp`. The routed tile width comes from
+  `qwen4exp_mmq_routed_tile_cols_for_counts`; `kPanel 32` is the measured
   optimum. A smaller width costs more than a larger one, because each column
   tile streams and re-decodes a full slice of a weight row.
 - Short Q4_K and Q5_K routed F16 tiles unpack the scale and minimum fields
@@ -374,9 +376,9 @@ vendored code is re-imported (see "Vendored-code obligations").
 
 ### Dense projections, heads and embeddings
 
-- `qfn_mmq_dense(weight_type, …)` handles the dense and shared-expert set:
+- `qwen4exp_mmq_dense(weight_type, …)` handles the dense and shared-expert set:
   Q8_0, Q2_0, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-  IQ4_NL and IQ4_XS. `qfn_mmq_dense_vec(M, N, K)` (same argument order as
+  IQ4_NL and IQ4_XS. `qwen4exp_mmq_dense_vec(M, N, K)` (same argument order as
   its siblings) routes through `moe_vector_projection` with
   `n_experts = n_expert_used = 1` and a pool-allocated zeroed ids buffer. It
   accepts the same formats as the gated path; Q5_0 and Q5_1 are rejected by
@@ -389,7 +391,7 @@ vendored code is re-imported (see "Vendored-code obligations").
   matrices and MMQ for other wide formats. The generic fallback rejects
   other types with an error. The error path distinguishes an unsupported
   format (probed through
-  `qfn_mmq_moe_gated_type`) from a launch failure. From nine rows
+  `qwen4exp_mmq_moe_gated_type`) from a launch failure. From nine rows
   `DenseBatch` quantizes an adapter format's whole activation batch once and
   projects it with one grouped dense-vector call; other matrices keep
   Dense's chunked dispatch.
@@ -403,11 +405,11 @@ vendored code is re-imported (see "Vendored-code obligations").
   shared-expert gate/up pair does the same; a single quantized projection
   quantizes in its own entry, and F16/BF16/F32 consumers trigger no pass.
   Every adapter format consumes the same rows:
-  `qfn_mmq_dense_vec_preq` passes them to the routed vector kernel with a
+  `qwen4exp_mmq_dense_vec_preq` passes them to the routed vector kernel with a
   zeroed single-expert id, so a K-quant/IQ projection reads the producer's
   codes, half `d` and `d*sum(q)` instead of re-quantizing the F32 rows. The
   MMVQ quantizer ignores the weight type, so rows written by
-  `qfn_mmq_quantize_q8_1`, the hyper-connection combine and the mix
+  `qwen4exp_mmq_quantize_q8_1`, the hyper-connection combine and the mix
   epilogue are interchangeable. A projection whose source already has
   producer-written rows consumes them directly.
   The decode GDN and attention-output producers write Q8_1 rows for every
@@ -709,16 +711,21 @@ Breaking any of them silently breaks session or audit replay.
 
 - Operator tests compare each type and role (dense, routed, paired, gated,
   head, embedding) exactly against F64 references computed by CPU
-  dequantization. The 30 `qwen38_flash_next.*` ctest suites are 19 HIP
-  suites — the 15 operator suites (`mtp_ops`, `blaslt_ops`, `hc_mix_ops`,
+  dequantization. The `qwen4exp.*` ctest suites contain 19 HIP suites: 16
+  operator suites (`mtp_ops`, `head_screen`, `blaslt_ops`, `hc_mix_ops`,
   `hc_route_ops`, `gdn_ops`, `attention_ops`, `moe_epilogue_ops`,
-  `moe_ids_ops`, `ple_ops`, `projection_ops`, `routed_wmma_ops`, `select_ops`,
-  `snapshot_copy`, `verification_sampling`, `wide_verification`) and
-  `decode_graph`, `in_pass_checkpoints`, `layered_prefill` and `stage_seam`,
-  which check graph replay, checkpoint frontiers, interleaved prefill and
-  stage overrides — plus the CPU suites (`runner_options`, `config`,
-  `continuation_layout`, `ngram`, `mtp_sampling`, `probe`, `prompt_lookup`,
-  `rope_scaling`, `rope_scaling_oracle`, `weights`, `catalog`).
+  `moe_ids_ops`, `projection_ops`, `routed_wmma_ops`, `routed_vec_ops`,
+  `select_ops`, `snapshot_copy`, `verification_sampling`,
+  `wide_verification`), plus `dflash2_ops`, `decode_graph`,
+  `invalid_expert_routing`. The 13 CPU suites are `runner_options`,
+  `weight_source`, `mtp_format_reject`, `continuation_layout`,
+  `image_context`, `ngram`, `script_extension`, `dflash2_metadata`,
+  `dflash2_policy`, `rope_scaling`, `rope_scaling_oracle`, `prompt_lookup`
+  and `tp_partition`. The 13 `qwen38_flash_next.*` suites are the model
+  checks (`probe`, `config`, `weights`, `catalog`, `mtp_sampling`,
+  `continuation_identity_test`) and the HIP model suites (`text_lora`,
+  `in_pass_checkpoints`, `dflash2_peer_graph_capture`, `layered_prefill`,
+  `stage_seam`, `planned_decode`, `tp_refusal`).
 - FMA and accumulation: every shared MMQ vector-dot accumulation is pinned
   with `__fadd_rn`/`__fmaf_rn` (`mmq.hpp` typed cases and `vecdotq.hpp`).
   Tests pin chunk-width exactness and the dense MMQ tile width. The Q6_K
@@ -883,7 +890,7 @@ Breaking any of them silently breaks session or audit replay.
 - Decode HC norm demand: `hc_mix_ops` pins the plain and Q8-producing
   combines byte-identical on the residual and F32 norm at widths 1-8, with
   one and multiple inject parts. The Q8 rows equal
-  `qfn_mmq_quantize_q8_1` over the stored norm and no byte past the width's
+  `qwen4exp_mmq_quantize_q8_1` over the stored norm and no byte past the width's
   rows is written; a following BF16 down projection produces identical
   bytes from either norm. A null gamma rejects the Q8 entry without
   launching and leaves the residual, norm and Q8 outputs untouched.
@@ -996,7 +1003,8 @@ From a clone with the iq3-xxs, iq3-s, iq4-xs and q4 GGUFs:
 ```sh
 # Tests (RelWithDebInfo + assertions)
 cmake --preset gpu-test && cmake --build --preset gpu-test
-ctest --preset gpu-full -R '^qwen38_flash_next\.' --output-on-failure   # 30 suites
+ctest --preset gpu-full -R '^qwen38_flash_next\.' --output-on-failure   # 13 suites
+ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 32 suites
 ctest --preset gpu-full -R 'ggml_dequant_test|ggml_gemm_parity_test|qwen_gemm_route_test'
 # In-pass checkpoint suite (needs the model and MTP shard paths):
 QWEN38_FLASH_NEXT_MODEL=FIRST.gguf QWEN38_FLASH_NEXT_MTP_MODEL=MTP.gguf \
@@ -1475,7 +1483,7 @@ Decode.
 
 ## Vendored-code obligations
 
-`kernels/rocm/mmq/VENDOR.md` records everything that must be re-applied
+`src/families/qwen/qwen4exp_mmq/VENDOR.md` records everything that must be re-applied
 when the vendored code is updated:
 
 - Q2_0 additions to `ggml-common.h`, `mmq.hpp`, `vecdotq.hpp` and
@@ -1524,14 +1532,14 @@ re-imports must re-apply the recorded blocks.
 | Area | Files |
 | --- | --- |
 | Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}` |
-| Loader | `src/models/qwen38_flash_next/weights.cpp` (`FormatOf`, role allowlists), `kernels/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`) |
-| Adapter (gufo-owned) | `kernels/rocm/mmq/qfn_mmq.h`, `qfn_mmq.hip.cpp`, `mmvq.hip.cpp`, `quantize.hip.cpp` |
-| Vendored MMQ | `kernels/rocm/mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
+| Loader | `src/families/qwen/qwen4exp_model/weights.cpp` (`FormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`) |
+| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h`, `qwen4exp_mmq.hip.cpp`, `mmvq.hip.cpp`, `quantize.hip.cpp` |
+| Vendored MMQ | `src/families/qwen/qwen4exp_mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
 | Shared decoders | `src/families/qwen/hip_common/quant_ops.hpp` (`DecodeQuantSub16`, IQ2/IQ3 grid-group decode) |
-| Executor / dispatch | `src/models/qwen38_flash_next/kernels/rocm/executor.cpp`, `batch.cpp` |
+| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/executor.cpp`, `batch.cpp` |
 | Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), small-batch/prefill waves under `src/families/qwen/kernels/` |
-| Operator tests | `tests/models/qwen38_flash_next/*_test.cpp`, `mtp_audit.cpp`, `gpu_probe.cpp`, `reference_probe.cpp` |
-| Core quant tests | `tests/core/ggml_dequant_test.cpp` |
+| Operator tests | `tests/families/qwen/qwen4exp/*_test.cpp`, `mtp_audit.cpp`, `gpu_probe.cpp`, `reference_probe.cpp`; model suites in `src/models/qwen38_flash_next/tests/` |
+| Core quant tests | `tests/runtime/quant/ggml_dequant_test.cpp`, `tests/runtime/quant/ggml_gemm_parity_test.cpp`, `src/models/qwen/tests/gemm_route_test.cpp` |
 | Benchmark and profiling tools | `tools/bench/`, `tools/prof/prof.py`, `tools/prof/isa_mix.py` |
 
 ## AI assistance
