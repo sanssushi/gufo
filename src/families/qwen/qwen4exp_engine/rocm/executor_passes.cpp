@@ -838,7 +838,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
 
     const float* next_norm = NextNorm(il);
-    const float* next_inject =
+    const void* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     const WeightType next_inject_type = next_norm != nullptr
                                             ? InjectType(layers[il + 1].hc_attn)
