@@ -1955,13 +1955,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   }
   if (half_output || quant_half) {
     const bool projected =
-        half_output
-            ? DenseF16Gemm(WeightsOf(l.ssm_out), DenseRowsOf(l.ssm_out), out_half,
-                           out, n_tokens, l.ssm_out.rows, l.ssm_out.cols,
-                           stream_, half_stride)
-            : DenseQuantF16Gemm(l.ssm_out.type, l.ssm_out.data, out_half, out,
-                                n_tokens, l.ssm_out.rows, l.ssm_out.cols,
-                                stream_, half_stride);
+        half_output ? DenseF16Gemm(WeightsOf(l.ssm_out), DenseRowsOf(l.ssm_out),
+                                   out_half, out, n_tokens, l.ssm_out.rows,
+                                   l.ssm_out.cols, stream_, half_stride)
+                    : DenseQuantF16Gemm(l.ssm_out.type, l.ssm_out.data,
+                                        out_half, out, n_tokens, l.ssm_out.rows,
+                                        l.ssm_out.cols, stream_, half_stride);
     if (!projected) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
