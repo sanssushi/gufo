@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <gufo/ext/experimental/steering_device.hpp>
 #include <hipcub/block/block_radix_sort.hpp>
 #include <stdexcept>
 #include <type_traits>
@@ -338,6 +339,39 @@ __device__ __forceinline__ std::uint32_t Bf16Bits(float x) {
 __device__ __forceinline__ void StoreRes4(std::uint16_t* p, float4 v) {
   *reinterpret_cast<uint2*>(p) = uint2{Bf16Bits(v.x) | (Bf16Bits(v.y) << 16),
                                        Bf16Bits(v.z) | (Bf16Bits(v.w) << 16)};
+}
+
+/// The steering scale of block output row `src` for thread `tx` of a
+/// kThreads part of a block (SteerRowScale: SteerKernel's order, through the
+/// part's kThreads floats `partial`). `width` 0 (a part past the last token)
+/// adds nothing. Every part of the block must call it: it holds block
+/// barriers.
+__device__ __forceinline__ float SteerScale4(const float* src,
+                                             const hip::SteeringTerm& steer,
+                                             std::uint32_t width,
+                                             std::uint32_t tx, float* partial) {
+  static_assert(kThreads == hip::kSteerThreads);
+  return hip::SteerRowScale([src](std::uint32_t i) { return src[i]; }, steer,
+                            width, partial, tx);
+}
+__device__ __forceinline__ float4 Steer4(float4 b, float scale,
+                                         const hip::SteeringTerm& steer,
+                                         std::uint32_t i) {
+  const float4 v = *reinterpret_cast<const float4*>(steer.v + i);
+  return float4{fmaf(scale, v.x, b.x), fmaf(scale, v.y, b.y),
+                fmaf(scale, v.z, b.z), fmaf(scale, v.w, b.w)};
+}
+/// Stores row `src` steered in place once every lane of the block has read
+/// it (a block barrier: every part must call it).
+__device__ __forceinline__ void StoreSteered4(float* src, float scale,
+                                              const hip::SteeringTerm& steer,
+                                              std::uint32_t width,
+                                              std::uint32_t tx) {
+  __syncthreads();
+  for (std::uint32_t i = tx * 4; i < width; i += kThreads * 4) {
+    auto* p = reinterpret_cast<float4*>(src + i);
+    *p = Steer4(*p, scale, steer, i);
+  }
 }
 
 /// The W8A8 GEMM's activation tiles: 16 tokens x one 32-wide K block,
@@ -2193,14 +2227,15 @@ static bool HcCombineMoeLaunchQ8(
     std::size_t xn_pad, std::size_t expert_stride) {
   constexpr std::uint32_t kHalves = 2;
   const auto typed = [&]<bool kSteer, typename In, typename Out>(Out* out,
-                                                                const In* in) {
+                                                                 const In* in) {
     const auto combine =
         inject_w != nullptr
             ? (!kPackedQ8 && inject_type == WeightType::kBF16
                    ? HcCombineMoeKernel<true, ExpertT, true, true, true, kQ8Out,
                                         kPackedQ8, In, Out, kHalves, kSteer>
-                   : HcCombineMoeKernel<true, ExpertT, true, true, false, kQ8Out,
-                                        kPackedQ8, In, Out, kHalves, kSteer>)
+                   : HcCombineMoeKernel<true, ExpertT, true, true, false,
+                                        kQ8Out, kPackedQ8, In, Out, kHalves,
+                                        kSteer>)
         : prior_out != nullptr
             ? (gamma ? HcCombineMoeKernel<true, ExpertT, true, false, false,
                                           kQ8Out, kPackedQ8, In, Out, kHalves,
@@ -2228,7 +2263,7 @@ static bool HcCombineMoeLaunchQ8(
       typed.template operator()<kSteer, float, float>(res, res);
     else if (res16_in)
       typed.template operator()<kSteer, std::uint16_t, std::uint16_t>(res16,
-                                                                     res16);
+                                                                      res16);
     else
       typed.template operator()<kSteer, float, std::uint16_t>(res16, res);
   };
