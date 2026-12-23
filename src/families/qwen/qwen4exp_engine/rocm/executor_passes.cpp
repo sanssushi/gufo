@@ -1106,8 +1106,7 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
       !HasSharedInputLora(l) && !Int8Experts(l);
   Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
           MixerNormUsesQ8(l.hc_ffn), MixerNormUsesQ8_1(l.hc_ffn),
-          InjectType(l.hc_ffn), MixerNormPadded(l.hc_ffn, rows, c),
-          &l.hc_ffn);
+          InjectType(l.hc_ffn), MixerNormPadded(l.hc_ffn, rows, c), &l.hc_ffn);
   mix_next_ = &l.router;
   const bool mixed_ok =
       HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
