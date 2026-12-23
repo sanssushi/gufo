@@ -2025,7 +2025,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   if (out_half != nullptr &&
       (last_only || out_stride < attn_width || out_stride % 8 != 0))
     return false;
-  const auto launch = [&]<std::uint32_t kHeads, std::uint32_t kKvHeads>() -> bool {
+  const auto launch =
+      [&]<std::uint32_t kHeads, std::uint32_t kKvHeads>() -> bool {
     if (out_half == nullptr) {
       return LaunchWmmaCausalAttention<kHeads, kKvHeads>(
           q, gate, k_cache, v_cache, mask, mask_words, out, n_tokens, start_pos,
