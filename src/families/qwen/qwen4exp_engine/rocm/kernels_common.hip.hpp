@@ -2130,7 +2130,7 @@ __global__ void HcCombineMoeKernel(
   for (std::uint32_t k = 0; k < kStreams; ++k) {
     float total = 0.0F;
     for (std::uint32_t q = 0; q < kThreads / 32; ++q) {
-      total += shared[k][q];
+      total = Materialize(total + shared[k][q]);
     }
     scale[k] = rsqrtf(total / static_cast<float>(hidden) + eps);
   }
