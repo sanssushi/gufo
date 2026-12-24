@@ -1503,6 +1503,15 @@ bool Executor::PleProjectRows(const DeviceLayer& l, const Scratch& base,
       if (done)
         return true;
     }
+    if (w.type == GgmlType::kBF16 && w.rows >= kDecodeGemvMaxRows) {
+      // Dense routes wide BF16 rows through the one-K-order kernel at every
+      // width; the batch must take the same route as a single session.
+      NarrowActivations(ple_emb_dev_, s_.x_half, false,
+                        std::size_t{rows} * w.cols, stream_);
+      return UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half),
+                                out, rows, w.rows, w.cols, stream_,
+                                WeightType::kBF16);
+    }
     return SmallGemmWholeRows(w.data, SmallType(w.type), ple_emb_dev_, out,
                               rows, w.rows, w.cols, stream_);
   };

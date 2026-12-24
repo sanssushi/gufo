@@ -855,12 +855,12 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
        (!model_->output_q6k().empty() || !model_->output_bf16().empty())))
     return Dense(w, x, out, rows, error);
   if (w.type == core::GgmlType::kBF16 && w.rows == 10240 && w.cols == 320 &&
-      rows >= 17 &&
+      rows > kDecodeRows &&
       static_cast<std::size_t>(rows) * w.cols <=
           static_cast<std::size_t>(options_.max_batch) *
               model_->max_half_cols()) {
-    // The HC up projection: from 17 rows one activation narrow and one exact
-    // GEMM keep the eight-row chunks' per-output K order and measure faster.
+    // The HC up projection: one activation narrow and one exact GEMM keep
+    // the per-output K order of Dense's single-row route at every width.
     NarrowActivations(x, s_.x_half, false,
                       static_cast<std::size_t>(rows) * w.cols, stream_);
     half_src_ = x;

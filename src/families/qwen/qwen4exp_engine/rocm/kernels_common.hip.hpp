@@ -1821,9 +1821,9 @@ __global__ void SmallGemmWideKernel(const void* w, const float* x, float* out,
         float dot = 0.0f;
 #pragma unroll
         for (unsigned r = 0; r < 8; ++r) {
-          dot += wv[r] * xv[j][r];
+          dot = __builtin_fmaf(wv[r], xv[j][r], dot);
         }
-        acc[row][j] += dot;
+        acc[row][j] = Materialize(acc[row][j] + Materialize(dot));
       }
     }
   }
@@ -1907,9 +1907,9 @@ __global__ void SmallGemmWideGroupedKernel(const void* w, const float* x,
         float dot = 0.0f;
 #pragma unroll
         for (unsigned r = 0; r < 8; ++r) {
-          dot += wv[r] * xv[j][r];
+          dot = __builtin_fmaf(wv[r], xv[j][r], dot);
         }
-        acc[row][j] += dot;
+        acc[row][j] = Materialize(acc[row][j] + Materialize(dot));
       }
     }
   }
