@@ -60,10 +60,11 @@ share a format; Q6_K, Q2_0 and IQ4_NL keep their separate dense waves at the
 widths where those are faster. Ordinary short-K F16/BF16 small projections
 use a four-element lane partition with a multi-step preload, exact 16-bit
 loads and a pinned FMA chain, while the long-K BF16 hyper-connection down
-projection keeps its eight-element wide GEMV. The BF16 hyper-connection
-down projection at wide prefill uses a 128-row x 128-token tile and
-reads F16 norm rows with a 32-half pad that the previous
-combine writes directly; the fused up epilogue reads the same pitch. The
+projection keeps its eight-element wide GEMV and accumulates both its
+single-width and grouped kernels through one pinned FMA chain. The BF16
+hyper-connection down projection at wide prefill uses a 128-row x 128-token
+tile and reads F16 norm rows with a 32-half pad that the previous combine
+writes directly; the fused up epilogue reads the same pitch. The
 BF16 hyper-connection up projection at decode uses a 256-row x 16-token
 tile; the wide fused mixer keeps its 128-row tile. BF16 PLE, K-quant/IQ
 attention's BF16 indexer, and non-fused BF16 mixer-up projections take
@@ -479,7 +480,10 @@ vendored code is re-imported (see "Vendored-code obligations").
   BF16 rows over the small-K group (the PLE key/value, indexer after
   K-quant/IQ attention and non-fused mixer up projections) take a 128-row ×
   128-token tile at 512 or more tokens and the 64-row tile below; both
-  stage BF16 to F16 and keep the same K order per output. The BF16
+  stage BF16 to F16 and keep the same K order per output. In the batched
+  PLE projection, a BF16 key or value matrix with at least 2,048 output
+  rows narrows the embedding rows and calls `UnquantizedF16Gemm`; narrower
+  BF16 matrices keep the whole-row small-GEMM route. The BF16
   [320,10240] mixer down projection at
   1,024 or more tokens uses a 128-row × 128-token tile and an optional
   32-half activation pitch; its third row block masks the 64 rows past
@@ -488,8 +492,8 @@ vendored code is re-imported (see "Vendored-code obligations").
   stay bit-exact across every prefill chunk width, between the two plans
   and between packed and padded activation rows. The BF16 [10240,320] mixer
   up projection at 1-8 tokens uses a 256-row × 16-token tile with the same
-  staged BF16 rounding and two K16 accumulator chains. At 17 or more rows
-  the batched projection route narrows every activation row once and issues
+  staged BF16 rounding and two K16 accumulator chains. From nine rows the
+  batched projection route narrows every activation row once and issues
   one call for the whole batch; the same per-output K order makes its bytes
   equal the eight-row groups. The 256-row tile also serves the HC down
   fusion, the BF16 indexer after K-quant/IQ attention, the alpha/beta
@@ -544,7 +548,10 @@ vendored code is re-imported (see "Vendored-code obligations").
   group, so the shape's 40 blocks per group fill the device instead of
   serializing (80 blocks at 16 rows, 120 at 20). A ragged final group clamps
   its invalid token rows to a live row and stores only its live rows; every
-  row keeps the eight-row wave's bytes. A generic whole-width `SmallGemm`
+  row keeps the eight-row wave's bytes. Both wide kernels accumulate each
+  eight-element dot with `__builtin_fmaf` and combine the per-wave partials
+  through `Materialize` at every token width, so single-width, grouped and
+  eight-row outputs keep the same bytes. A generic whole-width `SmallGemm`
   call uses a different four-element lane partition and is not
   byte-equivalent.
 
@@ -686,7 +693,9 @@ one narrower tail when needed. The BF16 hyper-connection down projection
 uses a different lane partition and its own grouped grid from nine rows.
 Long-K F16 GEMVs and large BF16 projections keep their decode-width
 arithmetic; the eligible BF16 hyper-connection up projection takes one
-whole-batch call from 17 rows.
+whole-batch call from nine rows, and a batched PLE projection routes BF16
+key or value matrices with at least 2,048 output rows through the same
+narrow-and-GEMM path as single-session decode.
 The routed experts take the complete-batch grouped route described under
 "Routed experts": one gate/up launch and one down launch per layer cover
 every row. Verification must match single-session decode row by row, and the
@@ -1052,10 +1061,10 @@ lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Candidate/main pairs | Best |
 | --- | --- | --- | ---: |
-| AR | pp2048, d32768 | `+0.62%`, `-0.05%` | +0.62% |
-| AR | tg128, d32768 | `+0.83%`, `-0.14%` | +0.83% |
-| MTP | pp2048, d32768 | `-0.17%`, `-0.29%` | -0.17% |
-| MTP | tg128, d32768 | `-0.31%`, `+0.50%` | +0.50% |
+| AR | pp2048, d32768 | `-0.82%`, `+0.45%` | +0.45% |
+| AR | tg128, d32768 | `-0.24%`, `-0.03%` | -0.03% |
+| MTP | pp2048, d32768 | `+0.06%`, `+0.03%` | +0.06% |
+| MTP | tg128, d32768 | `-0.55%`, `-0.94%` | -0.55% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1063,51 +1072,48 @@ of context tokens before generation;
 `tg128` is 128 generated tokens and `pp2048` is a 2048-token prompt.
 Model loading and prefix preparation are outside both timers.
 The shared Q8_0 MTP sidecar is attached in MTP mode for the MTP measurements
-and detached (`--speculative none`) for the AR measurements. Each published
-target cell compares a target and q4 on the same binary and uses the better
-of its same-round matched deltas; the Q4 control uses the better of its
-alternating pairs. The host alternates between a fast and a slower state in
-which the Q4 control drops by up to a fifth; a pair whose two runs land in
-different states does not define a Best cell. Each mode's two candidate/main
-pairs are adjacent alternations (main first, then candidate first) measured
-in one host state. The IQ3_S MTP decode cell uses a cooled
-four-run bracket (Q4, target, Q4). Depth-0 cells are
-advisory: they vary with run
-conditions and, for MTP decode, draft acceptance. At depth 32768, completion
-hashes and draft counts match across the four models. Negative values mean
-the target is slower than the control.
+and detached (`--speculative none`) for the AR measurements. The host
+alternates between a fast and a slower state in which the Q4 control drops by
+up to a fifth; a pair whose two runs land in different states does not define
+a cell. Each mode's two candidate/main pairs are adjacent alternations (main
+first, then candidate first) measured in one host state. Depth-32768 target
+cells compare a target and Q4 in a cooled Q4-target-Q4 bracket in the fast
+state and take the better same-state pair; depth-0 cells come from the two
+alternating rounds and are advisory: they vary with run conditions and, for
+MTP decode, draft acceptance. At depth 32768, completion hashes and draft
+counts match across the four models. Negative values mean the target is
+slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -5.78% | -7.69% | -6.49% |
-| AR | pp2048, d32768 | -6.00% | -7.22% | -6.38% |
-| AR | tg128, d0 | +8.29% | +1.02% | +13.38% |
-| AR | tg128, d32768 | +8.99% | +1.72% | +15.01% |
-| MTP | pp2048, d0 | -6.53% | -7.15% | -3.23% |
-| MTP | pp2048, d32768 | -3.47% | -6.05% | -7.16% |
-| MTP | tg128, d0 | -7.92% | -23.13% | +17.50% |
-| MTP | tg128, d32768 | -4.87% | -4.44% | -6.84% |
+| AR | pp2048, d0 | -1.80% | -1.35% | -0.05% |
+| AR | pp2048, d32768 | -6.17% | -6.90% | -6.75% |
+| AR | tg128, d0 | +4.96% | +0.47% | +13.11% |
+| AR | tg128, d32768 | +4.73% | +0.44% | +12.70% |
+| MTP | pp2048, d0 | -7.34% | -1.07% | -2.14% |
+| MTP | pp2048, d32768 | -6.68% | -6.95% | -6.64% |
+| MTP | tg128, d0 | +2.05% | -11.65% | +22.06% |
+| MTP | tg128, d32768 | +0.18% | -2.69% | -3.84% |
 
 At depth 32768 the AR decode cells are above Q4 for every mix: IQ3_XXS
-+8.99%, IQ3_S +1.72% and IQ4_XS +15.01%. MTP decode is 4.87% below for
-IQ3_XXS, 4.44% below for IQ3_S and 6.84% below for IQ4_XS; every MTP decode
-cell is inside the 5% target. AR prefill is 6.00% (IQ3_XXS), 7.22% (IQ3_S)
-and 6.38% (IQ4_XS) below Q4; MTP prefill is 3.47%, 6.05% and 7.16% below.
-The deep MTP cells time the multi-row
++4.73%, IQ3_S +0.44% and IQ4_XS +12.70%. MTP decode is 0.18% above Q4 for
+IQ3_XXS and 2.69% below for IQ3_S and 3.84% below for IQ4_XS; every MTP
+decode cell is inside the 5% target. AR prefill is 6.17% (IQ3_XXS), 6.90%
+(IQ3_S) and 6.75% (IQ4_XS) below Q4; MTP prefill is 6.68%, 6.95% and 6.64%
+below. The deep MTP cells time the multi-row
 verification forward because the copied prompt-lookup proposals bypass the
 draft head.
-The depth-32768 cells are same-round pairs measured in the fast host state,
-where the Q4 control reads about 1520-1545 t/s in AR and 1453-1460 t/s in
+The depth-32768 cells are same-state bracket pairs in the fast host state,
+where the Q4 control reads about 1558-1585 t/s in AR and 1501-1509 t/s in
 MTP prefill. The slower state drops the Q4 control by up to a fifth while
 the target lanes move less, so a pair that spans both states is not
 comparable.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
-Focused depth-32768 pairs measure the same ordering:
-IQ3_XXS and IQ3_S AR decode 8.99% and 1.72% above Q4, AR prefill 6.00% and
-7.22% below, MTP prefill 3.47% and 6.05% below, and MTP decode 4.87% below
-and 4.44% below. In the
+The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 4.73% and 0.44%
+above Q4, AR prefill 6.17% and 6.90% below, MTP prefill 6.68% and 6.95%
+below, and MTP decode 0.18% above and 2.69% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1170,10 +1176,9 @@ Decode.
   BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
   2-32 rows (117 GB/s at one token) while the same bytes run at
   150-190 GB/s in the up projection. At depth 32768 the IQ3_S and IQ3_XXS
-  deep MTP decode cells are within 0.5 points of each other, 4.44% and 4.87%
-  below Q4. IQ4_NL reads each expert's
-  K=640 weights once per two-token wave and measures about twice the
-  IQ3_XXS Q2_0 down, which uses four-token waves.
+  deep MTP decode cells sit 2.69% below and 0.18% above Q4. IQ4_NL reads
+  each expert's K=640 weights once per two-token wave and measures about
+  twice the IQ3_XXS Q2_0 down, which uses four-token waves.
 - A shared expert with quantized weights runs on the side stream beside the
   routed experts in decode when startup calibration selects the overlap. In
   the 8-row verification cycles it hides about 5 ms of projection work per
@@ -1232,9 +1237,11 @@ Decode.
   chains. The wide tile is dispatched only at 1,024 or more tokens; smaller
   widths keep the 64-row plan and packed activation rows. The BF16 up
   projection uses the spill-free 128-row fused mixer tile for wide inputs
-  and the 256-row × 16-token unquantized tile at 1-8 tokens; at 17 or more
-  rows the batched projection route narrows every activation row once and
-  issues one call for the whole batch. The BF16
+  and the 256-row × 16-token unquantized tile at 1-8 tokens; from nine rows
+  the batched projection route narrows every activation row once and issues
+  one call for the whole batch. In the batched PLE projection, a BF16 key or
+  value matrix with at least 2,048 output rows narrows the embedding rows
+  and calls `UnquantizedF16Gemm`. The BF16
    small-K projections (PLE, the indexer after K-quant/IQ attention and
    the non-fused mixer up) use the
   128-row tile at 512 or more tokens. Quantized dense
@@ -1510,9 +1517,9 @@ re-imports must re-apply the recorded blocks.
 - Q2_0 uses type id 42; keep its format handling isolated in the quant layer.
 - Multi-session batched decode keeps eight-row dense waves: the adapter's
   quantized formats group their full rows in one launch, while the
-  unquantized matrices (except the grouped BF16 hyper-connection down
-  projection) and the shared-expert gated vector path keep their chunked
-  calls (see above).
+  unquantized matrices (except the grouped BF16 hyper-connection projections
+  and the wide BF16 PLE route) and the shared-expert gated vector path keep
+  their chunked calls (see above).
 - `GdnRowSplitKernel`'s 112 B of scratch belongs to upstream code, not this
   feature.
 - `GatedDenseBatch` executor-level coverage comes from session replay.
