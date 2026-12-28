@@ -390,7 +390,7 @@ const std::vector<Role>& Roles() {
       {"blk.1.ple_conv1d.weight",
        {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16}},
       {"per_layer_token_embd.weight",
-       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kBF16}},
+       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ5_0, GgmlType::kBF16}},
       {"blk.0.hc_attn_norm.weight", {GgmlType::kF32}},
       {"blk.3.attn_q_norm.weight", {GgmlType::kF32}},
   };
