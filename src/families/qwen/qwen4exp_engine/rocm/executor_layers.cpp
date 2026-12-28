@@ -3243,13 +3243,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
-  if (q8_experts && MatrixRows(n_tokens)) {
-    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
-                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
-                    used, c.hidden_size, stream_);
-  } else {
-    MoeEpilogueRows(out, n_tokens, wmma_experts);
-  }
+  MoeEpilogueRows(out, n_tokens, wmma_experts);
   return true;
 }
 
