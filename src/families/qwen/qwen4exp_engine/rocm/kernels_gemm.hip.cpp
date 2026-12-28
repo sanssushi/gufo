@@ -755,11 +755,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         w_bytes + static_cast<std::size_t>(a_live[p] ? weight_row : (m_i - 1)) *
                       row_bytes;
   }
-  // Legacy low-bit SSM staging reads packed rows; all other routes take the
-  // caller's stride.
-  std::size_t x_stride = k;
-  if constexpr (!kSsmConv)
-    x_stride = input_stride != 0 ? input_stride : k;
+  const std::size_t x_stride = input_stride != 0 ? input_stride : k;
   const __half* b_ptr[kBPer];
 #pragma unroll
   for (int p = 0; p < kBPer; ++p) {
@@ -1358,7 +1354,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           const std::size_t xn_row =
               (kStageBf16 || kHcNormStrided) && norm_stride != 0 ? norm_stride
                                                                  : m;
-          const float4 v = Load4(xn + token * xn_row + stream * hidden + h);
+          const float4 v =
+              Load4(xn + token * (xn_row + xn_pad) + stream * hidden + h);
           // Preserve the separate mixer's F32 FMA rounding.
           value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
           value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -1372,9 +1369,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         if (y != nullptr)
           *reinterpret_cast<float4*>(y + token * hidden + h) = value;
         if (mixed_half != nullptr) {
-          *reinterpret_cast<__half2*>(mixed_half + token * hidden + h) =
+          const std::size_t half_row =
+              mixed_stride != 0 ? mixed_stride : hidden;
+          __half* out = mixed_half + token * half_row + h;
+          *reinterpret_cast<__half2*>(out) =
               __floats2half2_rn(value.x, value.y);
-          *reinterpret_cast<__half2*>(mixed_half + token * hidden + h + 2) =
+          *reinterpret_cast<__half2*>(out + 2) =
               __floats2half2_rn(value.z, value.w);
         }
         if (mixed_q8 != nullptr) {
@@ -1989,8 +1989,7 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     return false;
   const bool strided = input_stride != 0 && input_stride != k;
   if (strided && wtype == WeightType::kBF16 &&
-      (m != 320 || k != 10240 || batch < 1024 || input_stride < k ||
-       input_stride % 8 != 0))
+      (input_stride < k || input_stride % 8 != 0))
     return false;
   if (wtype == WeightType::kF16) {
     if (batch >= 1024) {
@@ -2018,7 +2017,9 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<256, 16, 1, 8, 1, 1, false, false, false, true,
                             false, false, false, true>),
-        narrow_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+        narrow_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+        nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+        PassCheckpoints{}, input_stride);
     return true;
   }
   // Wide BF16 mixer down projection [320, 10240]: the 128-row tile keeps
@@ -2053,7 +2054,9 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
     hipLaunchKernelGGL(
         (DenseF16GEMMKernel<128, 128, 2, 4, 2, 1, false, false, false, true,
                             false, false, false, true>),
-        wide_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+        wide_grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+        nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+        PassCheckpoints{}, input_stride);
     return true;
   }
   // 64-row x 128-token tiles (the W8A8 narrow geometry): half the weight
@@ -2065,7 +2068,9 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
   hipLaunchKernelGGL(
       (DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false, false, true, false,
                           false, false, true>),
-      grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr, nullptr,
+      nullptr, nullptr, nullptr, AttentionProjectionOutput{}, PassCheckpoints{},
+      input_stride);
   return true;
 }
 
@@ -2347,12 +2352,16 @@ void LaunchDenseQuantF16(const void* w, const __half* x, float* out,
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 2, false, false, false,
                               false, false, false, false, false, QType>),
-          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+          nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+          PassCheckpoints{}, input_stride);
     } else {
       hipLaunchKernelGGL(
           (DenseF16GEMMKernel<kWideBM, kBN, 1, 4, 2, 1, false, false, false,
                               false, false, false, false, false, QType>),
-          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+          grid, dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr,
+          nullptr, nullptr, nullptr, nullptr, AttentionProjectionOutput{},
+          PassCheckpoints{}, input_stride);
     }
     return;
   }
@@ -2361,7 +2370,9 @@ void LaunchDenseQuantF16(const void* w, const __half* x, float* out,
                           false, false, false, false, QType>),
       dim3(static_cast<unsigned int>((batch + 63) / 64),
            static_cast<unsigned int>((m + 127) / 128)),
-      dim3(kThreads), 0, stream, w, x, out, batch, m, k);
+      dim3(kThreads), 0, stream, w, x, out, batch, m, k, nullptr, nullptr,
+      nullptr, nullptr, nullptr, AttentionProjectionOutput{}, PassCheckpoints{},
+      input_stride);
 }
 
 bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
@@ -2374,8 +2385,7 @@ bool DenseQuantF16Gemm(core::GgmlType type, const void* w, const __half* x,
     return false;
   }
   if (input_stride != 0 && input_stride != k &&
-      (batch < 1024 || m != 2560 || k != 6144 || input_stride < k ||
-       input_stride % 8 != 0)) {
+      (input_stride < k || input_stride % 8 != 0)) {
     return false;
   }
   switch (type) {
@@ -2461,7 +2471,9 @@ bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
   if (n_tokens == 0 || (m != 16384 && m != 10240) || k != 2560 ||
       channels != 10240 || kernel != kSsmConvTaps || !KQuantWmmaType(type) ||
       k % core::QuantizedBlockElements(type) != 0 ||
-      (z_stream != nullptr && m != 16384)) {
+      (z_stream != nullptr && m != 16384) ||
+      (input_stride != 0 && input_stride != k &&
+       (input_stride < k || input_stride % 8 != 0))) {
     return false;
   }
   switch (type) {
@@ -2509,8 +2521,8 @@ bool HcDownF16SiluGemm(const void* w, const __half* x, __half* out,
     return false;
   }
   const bool strided = input_stride != 0 && input_stride != k;
-  if (strided && (wtype != WeightType::kBF16 || batch < 1024 ||
-                  input_stride < k || input_stride % 8 != 0)) {
+  if (strided && (wtype != WeightType::kBF16 || input_stride < k ||
+                  input_stride % 8 != 0)) {
     return false;
   }
   auto* half_out = reinterpret_cast<float*>(out);
@@ -2549,16 +2561,16 @@ bool HcDownF16SiluGemm(const void* w, const __half* x, __half* out,
                                            true, core::GgmlType::kQ8_0, true>),
                        grid, dim3(kThreads), 0, stream, w, x, half_out, batch,
                        m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-                       AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0,
-                       0, 0, 0, scale, 0);
+                       AttentionProjectionOutput{}, PassCheckpoints{},
+                       input_stride, 0, 0, 0, 0, 0, scale, 0);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<64, 128, 2, 2, 4, 1, false, false,
                                            false, true, false, false, false,
                                            false, core::GgmlType::kQ8_0, true>),
                        grid, dim3(kThreads), 0, stream, w, x, half_out, batch,
                        m, k, nullptr, nullptr, nullptr, nullptr, nullptr,
-                       AttentionProjectionOutput{}, PassCheckpoints{}, 0, 0, 0,
-                       0, 0, 0, scale, 0);
+                       AttentionProjectionOutput{}, PassCheckpoints{},
+                       input_stride, 0, 0, 0, 0, 0, scale, 0);
   }
   return true;
 }

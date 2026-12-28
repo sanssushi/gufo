@@ -866,6 +866,7 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     half_src_ = x;
     half_rows_ = rows;
     half_cols_ = w.cols;
+    half_stride_ = w.cols;
     half_bf16_ = false;
     if (!UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half), out,
                             rows, w.rows, w.cols, stream_, WeightType::kBF16))

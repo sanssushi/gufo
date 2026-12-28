@@ -392,10 +392,10 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         const std::uint32_t rows = std::min(piece, n_tokens - r0);
         const float* src = x + static_cast<std::size_t>(r0) * w.cols;
         PrepareHalfInput(src, rows, w.cols);
-        if (!DenseQuantF16Gemm(w.type, w.data,
-                               static_cast<const __half*>(s_.x_half),
-                               out + static_cast<std::size_t>(r0) * w.rows,
-                               rows, w.rows, w.cols, stream_)) {
+        if (!DenseQuantF16Gemm(
+                w.type, w.data, static_cast<const __half*>(s_.x_half),
+                out + static_cast<std::size_t>(r0) * w.rows, rows, w.rows,
+                w.cols, stream_, HalfStride(w.cols))) {
           AssignError(error_msg, "dense F16 quantized projection failed for " +
                                      std::string(core::ToString(w.type)));
           return false;
@@ -451,17 +451,10 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     // each token's K chain in K order, so mixer and indexer results stay
     // bit-exact across prefill chunk widths, and the fused and separate
     // mixer chains agree.
-    if (!(half_src_ == x && half_rows_ == n_tokens && half_cols_ == w.cols &&
-          !half_bf16_)) {
-      NarrowActivations(x, s_.x_half, false, static_cast<std::size_t>(n) * k,
-                        stream_);
-      half_src_ = x;
-      half_rows_ = n_tokens;
-      half_cols_ = w.cols;
-      half_bf16_ = false;
-    }
+    PrepareHalfInput(x, n_tokens, w.cols);
     if (!UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half), out,
-                            n, m, k, stream_, WeightType::kBF16)) {
+                            n, m, k, stream_, WeightType::kBF16,
+                            HalfStride(w.cols))) {
       AssignError(error_msg, "BF16 matrix projection failed");
       return false;
     }
@@ -1508,11 +1501,10 @@ bool Executor::PleProjectRows(const DeviceLayer& l, const Scratch& base,
     if (w.type == GgmlType::kBF16 && w.rows >= kDecodeGemvMaxRows) {
       // Dense routes wide BF16 rows through the one-K-order kernel at every
       // width; the batch must take the same route as a single session.
-      NarrowActivations(ple_emb_dev_, s_.x_half, false,
-                        std::size_t{rows} * w.cols, stream_);
+      PrepareHalfInput(ple_emb_dev_, rows, w.cols);
       return UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half),
                                 out, rows, w.rows, w.cols, stream_,
-                                WeightType::kBF16);
+                                WeightType::kBF16, HalfStride(w.cols));
     }
     return SmallGemmWholeRows(w.data, SmallType(w.type), ple_emb_dev_, out,
                               rows, w.rows, w.cols, stream_);
@@ -1748,7 +1740,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         n_tokens <= options_.max_batch &&
         (DenseF16Route(l.ssm_in, n_tokens) || quant_ssm) &&
         !HasMixerInputLora(l)) {
-      PrepareHalfInput(x, n_tokens, l.ssm_in.cols, quant_ssm);
+      PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       PassCheckpoints rows;
       rows.count = checkpoint.count;
       for (std::uint32_t i = 0; i < checkpoint.count; ++i)
@@ -1770,7 +1762,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                      static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
                      s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
                      l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
-                     stream_, rows, side_stream_, side_start_, 0)
+                     stream_, rows, side_stream_, side_start_,
+                     HalfStride(l.ssm_in.cols))
                : DenseF16SsmGemm(WeightsOf(l.ssm_in), DenseRowsOf(l.ssm_in),
                                  static_cast<const __half*>(s_.x_half),
                                  l.ssm_conv1d.f32(), s.conv_state, s_.qkvz,
@@ -1857,7 +1850,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
             l.ssm_qkv.type, l.ssm_qkv.data,
             static_cast<const __half*>(s_.x_half), l.ssm_conv1d.f32(),
             s.conv_state, s_.qkv, s_.conv_scratch, n_tokens, l.ssm_qkv.rows,
-            l.ssm_qkv.cols, channels, c.ssm_conv_kernel, stream_, rows);
+            l.ssm_qkv.cols, channels, c.ssm_conv_kernel, stream_, rows, nullptr,
+            nullptr, HalfStride(l.ssm_qkv.cols));
       }
       Q8Input xq;
       if (!QuantizeFor({&l.ssm_qkv, &l.ssm_gate}, x, n_tokens, c.hidden_size,
