@@ -280,6 +280,10 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   lookup_.Restore(header.lookup);
   ClearLineView();
   ResetThinkCloseCache();
+  copy_rows_ = 0;
+  copy_streak_ = 0;
+  copy_trust_ = 1.0F;
+  copied_ = false;
   std::memcpy(MutableLogits(), saved_logits, logits_.size_bytes());
   hidden_base_ = info.position - info.hidden_rows;
   RestoreCatchUp();
