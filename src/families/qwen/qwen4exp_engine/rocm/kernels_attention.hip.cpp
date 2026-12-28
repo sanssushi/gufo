@@ -2018,7 +2018,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     const std::uint64_t live_blocks =
         (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
     const std::uint64_t live_words = (live_blocks + 31) / 32;
-    if (live_blocks > (std::uint64_t{1} << kWmmaMemberShift) ||
+    if (live_blocks > (std::uint64_t{1} << kWmmaBlockBits) ||
         live_words > mask_words)
       return false;
   }
