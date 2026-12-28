@@ -17,13 +17,10 @@ constexpr unsigned kSsmProjectionTileTokens = kRegWTileTokens;
 // raw rows in qkv. Only the first three convolutions need another tile or
 // the previous chunk's history; all other rows are produced in LDS. A
 // thread takes four channels of a tile's three boundary tokens.
-__global__ void SsmConvBoundaryKernel(const float* qkv, const float* w,
-                                      const float* history, float* out,
-                                      std::uint32_t n_tokens,
-                                      std::uint32_t channels,
-                                      std::uint32_t stride,
-                                      std::uint32_t tile_tokens,
-                                      std::uint32_t history_stride) {
+__global__ void SsmConvBoundaryKernel(
+    const float* qkv, const float* w, const float* history, float* out,
+    std::uint32_t n_tokens, std::uint32_t channels, std::uint32_t stride,
+    std::uint32_t tile_tokens, std::uint32_t history_stride) {
   const std::uint32_t c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::uint32_t t0 = blockIdx.y * tile_tokens;
   if (c >= channels) {

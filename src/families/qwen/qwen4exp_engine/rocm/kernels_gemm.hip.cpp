@@ -2453,10 +2453,9 @@ void LaunchDenseF16Ssm(const void* w, const __half* x, const float* conv_w,
         channels);
   }
   hipLaunchKernelGGL(
-      SsmConvBoundaryKernel,
-      dim3(Blocks(channels / 4), (n_tokens + 31) / 32), dim3(kThreads), 0,
-      stream, qkvz, conv_w, history, convolved, n_tokens, channels, m, 32,
-      history_stride != 0 ? history_stride : channels);
+      SsmConvBoundaryKernel, dim3(Blocks(channels / 4), (n_tokens + 31) / 32),
+      dim3(kThreads), 0, stream, qkvz, conv_w, history, convolved, n_tokens,
+      channels, m, 32, history_stride != 0 ? history_stride : channels);
 }
 
 bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,

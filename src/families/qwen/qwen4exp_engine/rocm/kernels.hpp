@@ -672,16 +672,13 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
 /// (16384) or the standalone QKV width (10240, channels); other types
 /// launch nothing. A non-null `z_stream` receives the stacked Z rows' tiles
 /// after the QKV tiles (ordered through `z_start`), as DenseF16SsmGemm.
-bool DenseQuantF16SsmGemm(core::GgmlType type, const void* w, const __half* x,
-                          const float* conv_w, const float* history,
-                          float* qkvz, float* convolved, std::uint32_t n_tokens,
-                          std::uint32_t m, std::uint32_t k,
-                          std::uint32_t channels, std::uint32_t kernel,
-                          hipStream_t stream, PassCheckpoints checkpoints = {},
-                          hipStream_t z_stream = nullptr,
-                          hipEvent_t z_start = nullptr,
-                          std::size_t input_stride = 0,
-                          std::uint32_t history_stride = 0);
+bool DenseQuantF16SsmGemm(
+    core::GgmlType type, const void* w, const __half* x, const float* conv_w,
+    const float* history, float* qkvz, float* convolved, std::uint32_t n_tokens,
+    std::uint32_t m, std::uint32_t k, std::uint32_t channels,
+    std::uint32_t kernel, hipStream_t stream, PassCheckpoints checkpoints = {},
+    hipStream_t z_stream = nullptr, hipEvent_t z_start = nullptr,
+    std::size_t input_stride = 0, std::uint32_t history_stride = 0);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
