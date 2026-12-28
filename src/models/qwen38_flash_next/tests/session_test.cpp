@@ -1172,7 +1172,8 @@ void CheckDraftVocabLifecycle(const std::shared_ptr<qfn::Model>& model) {
   Require(t->Sync(thai, &error), error);
   sampling::SamplerState greedy({}, history(thai));
   HeadUse tabled;
-  const auto thai_out = decode_counted(*t, greedy, 8, &tabled);
+  // Enough cycles for the repeated continuation at any adaptive draft width.
+  const auto thai_out = decode_counted(*t, greedy, 12, &tabled);
   const auto& ts = t->Statistics();
   Require(tabled.drafting > 0, "no tabled cycle drafted through the MTP head");
   Require(tabled.small_head == tabled.drafting,
