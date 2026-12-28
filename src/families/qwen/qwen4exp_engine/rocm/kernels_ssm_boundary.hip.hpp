@@ -22,9 +22,10 @@ __global__ void SsmConvBoundaryKernel(const float* qkv, const float* w,
                                       std::uint32_t n_tokens,
                                       std::uint32_t channels,
                                       std::uint32_t stride,
+                                      std::uint32_t tile_tokens,
                                       std::uint32_t history_stride) {
   const std::uint32_t c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-  const std::uint32_t t0 = blockIdx.y * kSsmProjectionTileTokens;
+  const std::uint32_t t0 = blockIdx.y * tile_tokens;
   if (c >= channels) {
     return;
   }

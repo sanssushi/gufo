@@ -778,13 +778,12 @@ __launch_bounds__(256) __global__
             __builtin_memcpy(&w_high[S][b], blk + 2, 4);
             __builtin_memcpy(&w_codes[S][b], blk + 6, 16);
             w_head[S][b] =
-                row_live
-                    ? __builtin_bit_cast(
-                          std::uint32_t,
-                          __floats2half2_rn(
-                              __half2float(__builtin_bit_cast(__half, d)),
-                              -0.0F))
-                    : 0U;
+                row_live ? __builtin_bit_cast(
+                               std::uint32_t,
+                               __floats2half2_rn(
+                                   __half2float(__builtin_bit_cast(__half, d)),
+                                   -0.0F))
+                         : 0U;
           } else {
             w_high[S][b] = 0U;
             w_codes[S][b] = make_uint4(0U, 0U, 0U, 0U);
@@ -801,10 +800,11 @@ __launch_bounds__(256) __global__
             sub = {};
           }
           w_codes[S][b] = make_uint4(sub.w[0], sub.w[1], sub.w[2], sub.w[3]);
-          w_head[S][b] = row_live ? __builtin_bit_cast(
-                                        std::uint32_t,
-                                        __floats2half2_rn(sub.scale, -sub.offset))
-                                  : 0U;
+          w_head[S][b] = row_live
+                             ? __builtin_bit_cast(
+                                   std::uint32_t,
+                                   __floats2half2_rn(sub.scale, -sub.offset))
+                             : 0U;
         } else if constexpr (kQ5) {
           const std::uint8_t* blk = w_row + (kb * kBlockBytes);
           const uint2 head = *reinterpret_cast<const uint2*>(blk);
@@ -831,10 +831,10 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = (kQ5 || kQ5K) ? -1024.0F
+  constexpr float kMagic = (kQ5 || kQ5K)                ? -1024.0F
                            : kType == WeightType::kQ5_0 ? -1040.0F
-                           : kQ6K ? -1056.0F
-                                  : -1152.0F;
+                           : kQ6K                       ? -1056.0F
+                                                        : -1152.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>(int kb0) {
 #pragma unroll
@@ -1747,7 +1747,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                             ? RoutedPairF16Kernel<WeightType::kQ4_K>
                             : RoutedPairF16Kernel<WeightType::kQ5_K>;
     hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, gate, up, x,
-                       tiles, pad_bounds, rows_in, rows_out, out, m, k, x_stride);
+                       tiles, pad_bounds, rows_in, rows_out, out, m, k,
+                       x_stride);
     return true;
   }
   if (type == WeightType::kQ8_0) {

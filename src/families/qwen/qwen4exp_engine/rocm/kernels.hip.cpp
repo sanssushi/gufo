@@ -670,7 +670,7 @@ __global__ void HcCombineVec4Kernel(
       n = float4{v[c].x * sc * gm.x, v[c].y * sc * gm.y, v[c].z * sc * gm.z,
                  v[c].w * sc * gm.w};
       XnT* out = xn + (static_cast<std::size_t>(t) * xn_row) + e +
-                  (static_cast<std::size_t>(t) * xn_pad);
+                 (static_cast<std::size_t>(t) * xn_pad);
       if constexpr (std::is_same_v<XnT, float>) {
         *reinterpret_cast<float4*>(out) = n;
       } else {
@@ -1125,6 +1125,17 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
                           const void* inject_w, float* mixed,
                           __half* mixed_half, void* mixed_q8, float* inject,
                           std::uint32_t n_tokens, std::uint32_t hidden,
+                          hipStream_t stream, std::size_t half_stride,
+                          std::size_t xn_pad) {
+  HcMixEpilogueVec4F16(xn, gate, inject_w, mixed, mixed_half, mixed_q8, inject,
+                       n_tokens, hidden, stream, WeightType::kF32, 0,
+                       half_stride, xn_pad);
+}
+
+void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
+                          const void* inject_w, float* mixed,
+                          __half* mixed_half, void* mixed_q8, float* inject,
+                          std::uint32_t n_tokens, std::uint32_t hidden,
                           hipStream_t stream, WeightType inject_type,
                           std::uint32_t norm_stride, std::size_t half_stride,
                           std::size_t xn_pad) {
@@ -1476,15 +1487,31 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
                      float* inject_out, const void* inject_w,
-                     WeightType inject_type, std::uint32_t norm_stride,
                      std::uint16_t* res16, bool res16_in,
                      const hip::SteeringTerm& steer, std::size_t xn_pad,
                      std::size_t expert_stride) {
+  return HcCombineMoeF16(
+      res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
+      inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
+      prior_out, prior_w, inject_out, inject_w, WeightType::kF32, 0, res16,
+      res16_in, steer, xn_pad, expert_stride);
+}
+
+bool HcCombineMoeF16(
+    float* res, const __half* expert_out, const float* weights,
+    const float* shared_out, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
+    const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
+    std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
+    const float* prior_out, const float* prior_w, float* inject_out,
+    const void* inject_w, WeightType inject_type, std::uint32_t norm_stride,
+    std::uint16_t* res16, bool res16_in, const hip::SteeringTerm& steer,
+    std::size_t xn_pad, std::size_t expert_stride) {
   return HcCombineMoeLaunch(
       res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
       inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
-      prior_out, prior_w, inject_out, inject_w, inject_type, norm_stride,
-      res16, res16_in, steer, xn_pad, expert_stride);
+      prior_out, prior_w, inject_out, inject_w, inject_type, norm_stride, res16,
+      res16_in, steer, xn_pad, expert_stride);
 }
 
 /// res[t][s][i] += block_out[t][i] * w[t][s], the update a deferring
@@ -1620,8 +1647,8 @@ bool HcCombineF16Vec4(float* res, const float* block_out, const float* inject,
                                              float, 1, false, false, kSteer>);
     hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                        block_out, inject, inject_parts, gamma, xn, xn_q8,
-                       hidden, eps, defer_w, nullptr, nullptr, norm_stride,
-                       ~0U, steer, xn_pad);
+                       hidden, eps, defer_w, nullptr, nullptr, norm_stride, ~0U,
+                       steer, xn_pad);
     return defer_w != nullptr;
   };
   if (hidden <= 2 * 4 * kThreads) {
@@ -1636,22 +1663,33 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w, float* inject_out, const void* inject_w,
+                  const std::uint16_t* res16, const hip::SteeringTerm& steer,
+                  std::size_t xn_pad) {
+  return HcCombineF16(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+                      n_tokens, hidden, streams, eps, stream, defer_w,
+                      inject_out, inject_w, WeightType::kF32, 0, res16, steer,
+                      xn_pad);
+}
+
+bool HcCombineF16(float* res, const float* block_out, const float* inject,
+                  std::uint32_t inject_parts, const float* gamma, __half* xn,
+                  void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
+                  std::uint32_t streams, float eps, hipStream_t stream,
+                  float* defer_w, float* inject_out, const void* inject_w,
                   WeightType inject_type, std::uint32_t norm_stride,
-                  const std::uint16_t* res16,
-                  const hip::SteeringTerm& steer, std::size_t xn_pad) {
+                  const std::uint16_t* res16, const hip::SteeringTerm& steer,
+                  std::size_t xn_pad) {
   const bool strided = norm_stride != 0 && norm_stride != streams * hidden;
   if (streams == 4 && hidden % 128 == 0 && hidden <= kMaxKnownHidden) {
     return steer.v != nullptr
-               ? HcCombineF16Vec4<true>(res, block_out, inject, inject_parts,
-                                        gamma, xn, xn_q8, n_tokens, hidden, eps,
-                                        stream, defer_w, inject_out, inject_w,
-                                        inject_type, norm_stride, res16, steer,
-                                        xn_pad)
-               : HcCombineF16Vec4<false>(res, block_out, inject, inject_parts,
-                                         gamma, xn, xn_q8, n_tokens, hidden,
-                                         eps, stream, defer_w, inject_out,
-                                         inject_w, inject_type, norm_stride,
-                                         res16, steer, xn_pad);
+               ? HcCombineF16Vec4<true>(
+                     res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+                     n_tokens, hidden, eps, stream, defer_w, inject_out,
+                     inject_w, inject_type, norm_stride, res16, steer, xn_pad)
+               : HcCombineF16Vec4<false>(
+                     res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+                     n_tokens, hidden, eps, stream, defer_w, inject_out,
+                     inject_w, inject_type, norm_stride, res16, steer, xn_pad);
   }
   if (xn_pad != 0)
     throw std::logic_error("padded norm rows need the four-stream combine");

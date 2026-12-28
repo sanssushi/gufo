@@ -1945,9 +1945,10 @@ bool CheckQ6KWide() {
   auto* d_xf = Upload(xf);
   auto* d_ids = Upload(ids);
   auto* d_mmq = Upload(std::vector<float>(slots * m, 0.0F));
-  if (qwen4exp_mmq_q6_K_moe_raw(d_w, d_xf, d_ids, d_mmq, static_cast<int>(m),
-                                static_cast<int>(k), static_cast<int>(slots),
-                                static_cast<int>(experts), 1, nullptr) != 0)
+  if (qwen4exp_mmq_moe_raw(static_cast<int>(q::WeightType::kQ6_K), d_w, d_xf,
+                           d_ids, d_mmq, static_cast<int>(m),
+                           static_cast<int>(k), static_cast<int>(slots),
+                           static_cast<int>(experts), 1, nullptr) != 0)
     throw std::runtime_error("Q6_K MMQ routed GEMM failed");
   const auto mmq = Download(d_mmq, slots * m);
   double worst_mmq = 0.0;

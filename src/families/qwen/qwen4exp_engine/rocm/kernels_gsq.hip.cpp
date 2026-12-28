@@ -9,6 +9,7 @@ std::size_t RoutedF16BlockElems(WeightType type) {
   switch (type) {
     case WeightType::kQ4_K:
     case WeightType::kQ5_K:
+    case WeightType::kQ6_K:
     case WeightType::kIQ2_XXS:
     case WeightType::kIQ2_XS:
     case WeightType::kIQ2_S:

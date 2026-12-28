@@ -862,8 +862,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool defer_epilogue = !prefill_phase && next_norm != nullptr &&
                                   il + 1 < end_layer &&
                                   FusedMixer(layers[il + 1].hc_attn, rows);
-      if (!FfnOutput(l, rows, defer_epilogue, error_msg))
+      if (!FfnOutput(l, rows, defer_epilogue, error_msg)) {
         return false;
+      }
       // The next layer's attention mixer follows the MoE epilogue.
       if (il + 1 < end_layer)
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);

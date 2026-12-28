@@ -823,8 +823,6 @@ __device__ __forceinline__ std::size_t RoutedPanelAt(int bucket_begin,
          col % 64;
 }
 
-constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
-
 /// Lane i receives lane i ^ 16's value (XorLane(v, 16)) without tying the
 /// result to v: every lane is active, so the instruction's old operand is
 /// never read and needs no copy of v.
@@ -864,6 +862,40 @@ __device__ __forceinline__ std::uint32_t HeaderByte(const uint4& h,
 __device__ __forceinline__ float SiluScaleElement(float v, float scale) {
   const float t = Materialize(v * scale);
   return Materialize(SiluF(t));
+}
+
+/// block_q6_K: 128 low-nibble bytes, 64 high-bit bytes, 16 int8 scales of 16
+/// elements each, then d (F16). K block b of a superblock (half n = b / 4,
+/// quarter q = b % 4) takes element l (0-31) from nibble q / 2 of
+/// ql[64 n + 32 (q % 2) + l] and bits 2q of qh[32 n + l], with scale
+/// 8 n + 2 q + l / 16; the value is d * scale * (code - 32).
+constexpr std::size_t kQ6KBlockBytes = 210;
+
+/// The 16 codes (0-63, one per byte) of elements 16 `part` + 0..15 of K
+/// block `b` of a Q6_K superblock.
+__device__ __forceinline__ void Q6KCodes(const std::uint8_t* sb, int b,
+                                         int part, std::uint32_t (&codes)[4]) {
+  const int n = b / 4;
+  const int q = b % 4;
+  std::uint32_t ql[4];
+  std::uint32_t qh[4];
+  __builtin_memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
+  __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
+  const unsigned lo_shift = 4U * static_cast<unsigned>(q / 2);
+  const unsigned hi_shift = 2U * static_cast<unsigned>(q);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    codes[i] = ((ql[i] >> lo_shift) & 0x0F0F0F0FU) |
+               (((qh[i] >> hi_shift) & 0x03030303U) << 4U);
+  }
+}
+
+/// d * scale of 16-element group `g` (0-15) of a Q6_K superblock.
+__device__ __forceinline__ float Q6KScale(const std::uint8_t* sb, int g) {
+  const auto sc = static_cast<std::int8_t>(sb[192 + g]);
+  std::uint16_t d;
+  __builtin_memcpy(&d, sb + 208, 2);
+  return __half2float(__ushort_as_half(d)) * static_cast<float>(sc);
 }
 
 // Compressed BF16 projections (DeviceTensor::c12; layout in kernels.hpp).
@@ -2057,7 +2089,8 @@ __global__ void HcCombineMoeKernel(
     } else if (i < limit) {
       for (std::uint32_t k = 0; k < used; ++k) {
         const float wk = weights[t * used + k];
-        const float4 e = Load4(rows + static_cast<std::size_t>(k) * expert_stride + i);
+        const float4 e =
+            Load4(rows + static_cast<std::size_t>(k) * expert_stride + i);
         b.x += wk * e.x;
         b.y += wk * e.y;
         b.z += wk * e.z;
