@@ -77,13 +77,17 @@ layers whose consumers read only the producer-written F16 rows: the GSQ
 attention, SSM, shared-expert and routed projections.
 
 Prefill runs the DeltaNet recurrence in row-split blocks, with the gated
-output norm fused into the epilogue. The stacked SSM projection puts its Z
-rows on a second stream after the QKV tiles; the epilogue waits for them
-before it reads them. A shared expert with quantized weights also runs on a
-second stream beside the routed experts at wide prefill; its gate/up
-projections read token rows that the main stream narrowed, so the side
-stream never writes them. In decode, a shared expert with quantized
-weights also overlaps when startup calibration selects that layout.
+output norm fused into the epilogue. Passes of 2048 or more tokens split
+the recurrence at whole 128-token tiles (`RecurrenceInParts`); each part
+passes its history rows to the convolution with their row pitch
+(`history_stride`), and a part boundary matches the unsplit pass. The
+stacked SSM projection puts its Z rows on a second stream after the QKV
+tiles; the epilogue waits for them before it reads them. A shared expert
+with quantized weights also runs on a second stream beside the routed
+experts at wide prefill; its gate/up projections read token rows that the
+main stream narrowed, so the side stream never writes them. In decode, a
+shared expert with quantized weights also overlaps when startup
+calibration selects that layout.
 
 The same calibration enables read-only weight prefetch into MALL for
 decode passes of up to eight rows. A separate stream reads up to 12 MiB of
@@ -92,6 +96,19 @@ mixer down projection. Sparse attention skips the output-and-mixer
 prefetch; the next layer's mixer down projection can still be prefetched
 after the MoE. Prefill does not queue these reads, and each decode pass
 joins the stream before the pass or its graph capture ends.
+
+Decode-sized target head passes can be screened: `ScreenPlan` gives each
+row its top count, span, allowed-token mask and penalty bound, and the
+planar head writes only its kept entries. `ReadScreenedRow` returns those
+entries with the row's mask and threshold; `ReadAllowedRow` projects a
+masked row through the planar head when a grammar needs it, and
+`MaskBuilder` builds uncached grammar masks on a worker thread beside the
+pass. A planar Q8_0 head screens through
+`qwen4exp_mmq_q8_0p_screen_head_preq`; a planar Q6_K head screens through
+`qwen4exp_mmq_q6_Kp_screen_head_preq`.
+The Q6_K layout covers gfx1151 with 32-lane warps, 2048 columns, at least
+256 rows in multiples of 8 and 128-byte alignment; other heads keep the
+dense unscreened path.
 
 Eligible narrow decode passes fuse the router projection with expert
 selection, the sparse indexer projections with key updates and pooling, and
@@ -107,7 +124,11 @@ lone prefill passes. Both sets reserve padded BF16 mixer norm rows when needed
 and share the fixed zero expert IDs used by decode. Wide scratch is released
 before decoding and when the runner becomes idle.
 Custom attention, SSM and MoE stages receive the F32 mixer output even when
-the default path can use F16 rows alone.
+the default path can use F16 rows alone. LoRA adapters use the shared
+target-pass structures (`LoraBatch`/`LoraRun`, `AddLoraRows`/`AddLoraSlots`)
+across adapter scales; a layer with mixer-input or adapter-output updates
+keeps the separate projection or output path so the adapter update lands
+around the fused GSQ kernels.
 
 ## Targets and artifacts
 
@@ -186,8 +207,9 @@ Facts that shape the implementation:
   `core::QuantizedBlockElements`/`QuantizedRowBytes`; the two definitions
   agree.
 - Per-role allowed-type lists. The lists cover the GSQ mixes, UD-Q4_K_XL
-  and UD-IQ4_XS. Q5_0 is accepted for routed down projections only. The
-  GSQ types by role are:
+  and UD-IQ4_XS. Q5_0 is accepted for routed down projections and the
+  CPU-read PLE table (`per_layer_token_embd.weight`). The GSQ types by
+  role are:
 
 | Role | Types |
 | --- | --- |
@@ -195,6 +217,7 @@ Facts that shape the implementation:
 | shared expert (ffn_*_shexp) | Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, IQ4_NL, Q2_0 |
 | experts (ffn_*_exps) | IQ4_NL, Q2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS |
 | embd (token_embd) | IQ3_S, IQ4_XS |
+| PLE table (`per_layer_token_embd.weight`) | IQ4_NL, Q8_0, Q5_0, BF16 |
 | output | Q5_K (iq3-xxs), Q6_K (iq3-s) |
 | router, ffn_gate_inp_shexp, GDN alpha/beta | BF16 |
 | ple_conv1d | F16 |
@@ -222,6 +245,20 @@ Facts that shape the implementation:
 - The provider probe accepts the supported GSQ expert formats and Q5_0 down
   projections, and declines unsupported trunk expert formats.
   `qwen38_flash_next.probe` checks accepted and rejected roles.
+- A planar output head is planned at load only where its layout is supported:
+  a Q8_0 head through the planar Q8_0 eligibility rules, and a Q6_K head on
+  gfx1151 with 32-lane warps, 2048 columns, at least 256 rows in multiples
+  of 8 and 128-byte alignment (`qwen4exp_mmq_q6_Kp_supported` and
+  `qwen4exp_mmq_q6_Kp_convertible`). Other heads keep their native rows.
+  `qwen4exp.q6k_head_screen` returns skip code 77 on a GPU without the
+  layout.
+- Load-time buffers and executor scratch are taken through a
+  `hip::BufferSink`: `AllocatingSink` allocates them and `CountingSink`
+  totals the identical requests for `Executor::Count` and the model's
+  announced memory need. `Executor::TakeBuffers` takes every session
+  pointer, including the GSQ `shexp_ids` scratch and the planar screen
+  buffers. `qwen4exp_uncounted_allocations_test` pins that no load-time
+  allocation bypasses the sink.
 
 ## GPU execution paths
 
@@ -473,7 +510,11 @@ vendored code is re-imported (see "Vendored-code obligations").
   the register variant is slower for them (see "Performance state").
   The stacked [QKV; gate] projection, Q8_0 or K-quant/IQ, splits its Z rows
   into a second launch on the side stream after the QKV tiles; the epilogue
-  waits for them before it reads z.
+  waits for them before it reads z. The quantized route passes the prepared
+  activation row stride (`input_stride`) and, in a split recurrence, the
+  previous part's raw history pitch (`history_stride`) through
+  `SsmConvBoundaryKernel`, which keeps its 32-token transpose tiles; the
+  non-quantized RegW route keeps 128-token tiles.
 - `UnquantizedF16Gemm` takes F16 activation rows. F16 weights use 64-row ×
   64-token tiles below 1,024 tokens and 128-row × 128-token tiles from 1,024.
   BF16 weights stage as F16 and generally use 64-row × 128-token tiles.
@@ -497,7 +538,9 @@ vendored code is re-imported (see "Vendored-code obligations").
   one call for the whole batch; the same per-output K order makes its bytes
   equal the eight-row groups. The 256-row tile also serves the HC down
   fusion, the BF16 indexer after K-quant/IQ attention, the alpha/beta
-  projections and the tuned F16 BLAS shapes.
+  projections and the tuned F16 BLAS shapes. Grouped BF16 prefill GEMMs
+  take `TryLaunchBf16PrefillWave64` in `bf16_prefill_wave64.hip`, compiled
+  without SLP vectorization; each dot product keeps decode's FP32 order.
 - For packed Q8_0 Q/K/V, the indexer narrows activations to BF16 and uses
   `BlasLt::Gemm` on the matrix path. Decode-width projections use
   `SmallGemm`. When the batch already supplies the Q/K/V projections, its
@@ -720,30 +763,43 @@ Breaking any of them silently breaks session or audit replay.
 
 - Operator tests compare each type and role (dense, routed, paired, gated,
   head, embedding) exactly against F64 references computed by CPU
-  dequantization. The `qwen4exp.*` ctest suites contain 19 HIP suites: 16
-  operator suites (`mtp_ops`, `head_screen`, `blaslt_ops`, `hc_mix_ops`,
-  `hc_route_ops`, `gdn_ops`, `attention_ops`, `moe_epilogue_ops`,
-  `moe_ids_ops`, `projection_ops`, `routed_wmma_ops`, `routed_vec_ops`,
-  `select_ops`, `snapshot_copy`, `verification_sampling`,
+  dequantization. The `qwen4exp.*` ctest suites contain 24 HIP suites: 17
+  operator suites (`mtp_ops`, `head_screen`, `q6k_head_screen`, `blaslt_ops`,
+  `hc_mix_ops`, `hc_route_ops`, `gdn_ops`, `attention_ops`,
+  `moe_epilogue_ops`, `moe_ids_ops`, `projection_ops`, `routed_wmma_ops`,
+  `routed_vec_ops`, `select_ops`, `snapshot_copy`, `verification_sampling`,
   `wide_verification`), plus `dflash2_ops`, `decode_graph`,
-  `invalid_expert_routing`. The 13 CPU suites are `runner_options`,
-  `weight_source`, `mtp_format_reject`, `continuation_layout`,
-  `image_context`, `ngram`, `script_extension`, `dflash2_metadata`,
-  `dflash2_policy`, `rope_scaling`, `rope_scaling_oracle`, `prompt_lookup`
-  and `tp_partition`. The 13 `qwen38_flash_next.*` suites are the model
-  checks (`probe`, `config`, `weights`, `catalog`, `mtp_sampling`,
-  `continuation_identity_test`) and the HIP model suites (`text_lora`,
-  `in_pass_checkpoints`, `dflash2_peer_graph_capture`, `layered_prefill`,
-  `stage_seam`, `planned_decode`, `tp_refusal`).
+  `invalid_expert_routing` and the four `decode_expert_rows_{640,512,320,256}`
+  cases. The 14 CPU suites are `runner_options`, `weight_source`,
+  `mtp_format_reject`, `continuation_layout`, `image_context`, `ngram`,
+  `script_extension`, `dflash2_metadata`, `screened_row`, `dflash2_policy`,
+  `rope_scaling`, `rope_scaling_oracle`, `prompt_lookup` and `tp_partition`.
+  The 13 `qwen38_flash_next.*` suites are the model checks (`probe`,
+  `config`, `weights`, `catalog`, `mtp_sampling`, `memory_need`) and the HIP
+  model suites (`text_lora`, `in_pass_checkpoints`,
+  `dflash2_peer_graph_capture`, `layered_prefill`, `stage_seam`,
+  `planned_decode`, `tp_refusal`).
+- Screened selection: `screened_row` compares `ScreenedArgmax` and
+  `ScreenedDistribution` over planned rows (`PlanScreen`, `MaskBuilder`) with
+  the sampler's whole-row selection for greedy, sampling, penalties and
+  grammars; an undecided row falls back to a masked row or the full head row.
+  `head_screen` and `q6k_head_screen` pin the planar Q8_0 and Q6_K layouts,
+  their bit-exact logits at every width, screened entries equal to the full
+  head's logits, zeroed launch scratch and repeated launches.
 - FMA and accumulation: every shared MMQ vector-dot accumulation is pinned
   with `__fadd_rn`/`__fmaf_rn` (`mmq.hpp` typed cases and `vecdotq.hpp`).
   Tests pin chunk-width exactness and the dense MMQ tile width. The Q6_K
   sixteen-token tile pins the integer-dot times weight-scale product in FP32
   before the activation-scale multiply, with a materialization barrier
-  against reassociation. The reason is that `-ffast-math` reassociation
+  against reassociation. `HcCombineKernel` reduces the residual RMS through
+  `BlockSum<true>`, keeping the source-order sum across HIP compilers. The
+  reason is that `-ffast-math` reassociation
   (one to eight units in the last place)
   breaks downstream byte-exactness assumptions (HC epilogues, batch
   invariance).
+- Snapshot restore: `Session::RestoreSnapshotImpl` resets the request's
+  copied-row state (`copy_rows_`, `copy_streak_`, `copy_trust_`, `copied_`),
+  so a restored request takes the same copied draft rows as a fresh one.
 - Invariance checks: routed batch-width exactness (a 224-row batch vs a 96-row
   final chunk), MMQ tile-width invariance (`CheckMoeWidthExact`),
   dense-vector rows bit-identical across 1-64 tokens including the grouped
@@ -1013,7 +1069,7 @@ From a clone with the iq3-xxs, iq3-s, iq4-xs and q4 GGUFs:
 # Tests (RelWithDebInfo + assertions)
 cmake --preset gpu-test && cmake --build --preset gpu-test
 ctest --preset gpu-full -R '^qwen38_flash_next\.' --output-on-failure   # 13 suites
-ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 32 suites
+ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 38 suites
 ctest --preset gpu-full -R 'ggml_dequant_test|ggml_gemm_parity_test|qwen_gemm_route_test'
 # In-pass checkpoint suite (needs the model and MTP shard paths):
 QWEN38_FLASH_NEXT_MODEL=FIRST.gguf QWEN38_FLASH_NEXT_MTP_MODEL=MTP.gguf \
@@ -1061,10 +1117,10 @@ lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Candidate/main pairs | Best |
 | --- | --- | --- | ---: |
-| AR | pp2048, d32768 | `-0.82%`, `+0.45%` | +0.45% |
-| AR | tg128, d32768 | `-0.24%`, `-0.03%` | -0.03% |
-| MTP | pp2048, d32768 | `+0.06%`, `+0.03%` | +0.06% |
-| MTP | tg128, d32768 | `-0.55%`, `-0.94%` | -0.55% |
+| AR | pp2048, d32768 | `-0.59%`, `-0.25%` | -0.25% |
+| AR | tg128, d32768 | `-0.43%`, `-0.40%` | -0.40% |
+| MTP | pp2048, d32768 | `-0.97%`, `+2.96%` | +2.96% |
+| MTP | tg128, d32768 | `+0.11%`, `-0.81%` | +0.11% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1086,34 +1142,33 @@ slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -1.80% | -1.35% | -0.05% |
-| AR | pp2048, d32768 | -6.17% | -6.90% | -6.75% |
-| AR | tg128, d0 | +4.96% | +0.47% | +13.11% |
-| AR | tg128, d32768 | +4.73% | +0.44% | +12.70% |
-| MTP | pp2048, d0 | -7.34% | -1.07% | -2.14% |
-| MTP | pp2048, d32768 | -6.68% | -6.95% | -6.64% |
-| MTP | tg128, d0 | +2.05% | -11.65% | +22.06% |
-| MTP | tg128, d32768 | +0.18% | -2.69% | -3.84% |
+| AR | pp2048, d0 | -6.97% | -13.61% | -0.50% |
+| AR | pp2048, d32768 | -8.08% | -7.84% | -6.71% |
+| AR | tg128, d0 | -0.42% | -11.77% | +1.11% |
+| AR | tg128, d32768 | -0.12% | -11.23% | +2.09% |
+| MTP | pp2048, d0 | -13.39% | -9.76% | -2.04% |
+| MTP | pp2048, d32768 | -7.42% | -7.70% | -6.61% |
+| MTP | tg128, d0 | -6.96% | -18.74% | +14.11% |
+| MTP | tg128, d32768 | +0.45% | -5.38% | -5.12% |
 
-At depth 32768 the AR decode cells are above Q4 for every mix: IQ3_XXS
-+4.73%, IQ3_S +0.44% and IQ4_XS +12.70%. MTP decode is 0.18% above Q4 for
-IQ3_XXS and 2.69% below for IQ3_S and 3.84% below for IQ4_XS; every MTP
-decode cell is inside the 5% target. AR prefill is 6.17% (IQ3_XXS), 6.90%
-(IQ3_S) and 6.75% (IQ4_XS) below Q4; MTP prefill is 6.68%, 6.95% and 6.64%
-below. The deep MTP cells time the multi-row
+At depth 32768 the AR decode cells are 0.12% below Q4 for IQ3_XXS, 11.23%
+below for IQ3_S and 2.09% above for IQ4_XS. MTP decode is 0.45% above Q4 for
+IQ3_XXS, 5.38% below for IQ3_S and 5.12% below for IQ4_XS. AR prefill is
+8.08% (IQ3_XXS), 7.84% (IQ3_S) and 6.71% (IQ4_XS) below Q4; MTP prefill is
+7.42%, 7.70% and 6.61% below. The deep MTP cells time the multi-row
 verification forward because the copied prompt-lookup proposals bypass the
 draft head.
 The depth-32768 cells are same-state bracket pairs in the fast host state,
-where the Q4 control reads about 1558-1585 t/s in AR and 1501-1509 t/s in
-MTP prefill. The slower state drops the Q4 control by up to a fifth while
-the target lanes move less, so a pair that spans both states is not
-comparable.
+where the Q4 control reads about 1599-1632 t/s in AR prefill, 32.8-33.1 t/s
+in AR decode, 1565-1579 t/s in MTP prefill and 131.9-132.8 t/s in MTP
+decode. The slower state drops the Q4 control by up to a fifth while the
+target lanes move less, so a pair that spans both states is not comparable.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
-The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 4.73% and 0.44%
-above Q4, AR prefill 6.17% and 6.90% below, MTP prefill 6.68% and 6.95%
-below, and MTP decode 0.18% above and 2.69% below. In the
+The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 0.12% and 11.23%
+below Q4, AR prefill 8.08% and 7.84% below, MTP prefill 7.42% and 7.70%
+below, and MTP decode 0.45% above and 5.38% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1121,10 +1176,9 @@ K-quant/IQ `ssm_in` projection runs at 28.4 TF/s and the same kernel over
 F16 weight rows reaches 32.9 TF/s on the same shapes, so the per-sub-block
 decode bounds the recoverable route time at about 22 ms of the 1.47 s
 prefill pass. Both lanes place their shared expert on the side stream, and
-the GSQ mixes keep it there in decode. The
-IQ3_S MTP decode gap is kernel time in the wide verification cycles, the
-IQ4_NL routed down and the BF16 hyper-connection chain described under
-Decode.
+the GSQ mixes keep it there in decode. The IQ3_S decode gap is kernel time
+in the wide verification cycles, the IQ4_NL routed down and the BF16
+hyper-connection chain described under Decode.
 
 ### Decode
 
@@ -1539,14 +1593,15 @@ re-imports must re-apply the recorded blocks.
 | Area | Files |
 | --- | --- |
 | Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}` |
-| Loader | `src/families/qwen/qwen4exp_model/weights.cpp` (`FormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`) |
-| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h`, `qwen4exp_mmq.hip.cpp`, `mmvq.hip.cpp`, `quantize.hip.cpp` |
+| Loader | `src/families/qwen/qwen4exp_model/weights.cpp` (`FormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`), `src/runtime/hip/buffer_sink.hpp` (`BufferSink`, `CountingSink`, `TakeBuffers` walk) |
+| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/{qwen4exp_mmq.h, qwen4exp_mmq.hip.cpp, mmvq.hip.cpp, quantize.hip.cpp, q6k_head_screen.hip.cpp, q6k_planar.hpp}` |
 | Vendored MMQ | `src/families/qwen/qwen4exp_mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
 | Shared decoders | `src/families/qwen/hip_common/quant_ops.hpp` (`DecodeQuantSub16`, IQ2/IQ3 grid-group decode) |
-| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/executor.cpp`, `batch.cpp` |
-| Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), small-batch/prefill waves under `src/families/qwen/kernels/` |
+| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/{executor.cpp, executor_layers.cpp, executor_passes.cpp, executor_screen.cpp}`, `engine_screen.cpp`, `screened_row.hpp`, `mask_builder.hpp`, `src/families/qwen/qwen4exp_engine/rocm/batch.cpp` |
+| Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `kernels_regw_gemm.hip.cpp`, `kernels_routed_gemm.hip.cpp`, `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), `bf16_prefill_wave64.hip`, small-batch waves under `src/families/qwen/kernels/` |
 | Operator tests | `tests/families/qwen/qwen4exp/*_test.cpp`, `mtp_audit.cpp`, `gpu_probe.cpp`, `reference_probe.cpp`; model suites in `src/models/qwen38_flash_next/tests/` |
 | Core quant tests | `tests/runtime/quant/ggml_dequant_test.cpp`, `tests/runtime/quant/ggml_gemm_parity_test.cpp`, `src/models/qwen/tests/gemm_route_test.cpp` |
+| Scratch allowances | `tools/ci/kernel-resources.json` |
 | Benchmark and profiling tools | `tools/bench/`, `tools/prof/prof.py`, `tools/prof/isa_mix.py` |
 
 ## AI assistance
