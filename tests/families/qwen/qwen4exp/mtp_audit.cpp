@@ -398,8 +398,8 @@ void AuditMtp(q::rocm::Executor& exec, const q::rocm::DeviceModel& device,
       // The device expands inject weights to F32, so this projection uses
       // unquantized normalized activations even when the GGUF stores Q8_0.
       std::vector<float> inject_norm(gpu.attention), inject(c.hc_count);
-      const auto* gamma = static_cast<const float*>(
-          reference_weights.block.hc_ffn.norm.data);
+      const auto* gamma =
+          static_cast<const float*>(reference_weights.block.hc_ffn.norm.data);
       for (std::uint32_t s = 0; s < c.hc_count; ++s)
         q::cpu::RmsNorm(
             std::span(inject_norm)
