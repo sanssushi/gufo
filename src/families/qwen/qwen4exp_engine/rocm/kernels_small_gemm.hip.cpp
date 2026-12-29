@@ -695,7 +695,7 @@ void SmallGemmForType(const void* w, const float* x, float* out,
   // The 16-bit few-row, long-K shapes take the wide waves.
   constexpr bool kWide = type == WeightType::kBF16 || type == WeightType::kF16;
   if constexpr (kWide) {
-    if (m <= 512 && k >= 8192 && tokens >= 1 && tokens <= 8) {
+    if (m >= 320 && m <= 512 && k >= 8192 && tokens >= 1 && tokens <= 8) {
       switch (tokens) {
         case 1:
           return LaunchSmallGemmWide<type, 1>(w, x, out, m, k, stream);
