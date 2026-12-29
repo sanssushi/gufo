@@ -1421,172 +1421,171 @@ struct Uploader {
     d.inject = CopyF32(m.inject);
     return d;
   }
-  }
+}
 
-  /// BF16 projections HalfProjection uploads: plain tensors of one width.
-  static bool Halvable(std::initializer_list<const TensorRef*> parts) {
+/// BF16 projections HalfProjection uploads: plain tensors of one width.
+static bool Halvable(std::initializer_list<const TensorRef*> parts) {
+  for (const TensorRef* t : parts) {
+    if (t->empty() || t->format_state != nullptr ||
+        t->type != core::GgmlType::kBF16 || t->experts != 1 ||
+        t->cols != (*parts.begin())->cols || t->cols % 32 != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Projection(), or HalfProjection() for a BF16 one. The upload hint
+/// (shared-expert placement) applies to Projection() only; F16 rows are
+/// one host allocation like the other F16 stacks.
+DeviceTensor DenseProjection(const TensorRef& t,
+                             const qx::UploadHint& hint = {}) {
+  return Halvable({&t}) ? HalfProjection({&t}) : Projection(t, hint);
+}
+
+/// `split` loads this rank's heads of the GDN or attention block (`heads`
+/// are then this rank's) and its share of the experts. The target verifies
+/// what a `draft` block proposes, so its mixers need not run as stored.
+DeviceLayer Layer(const LayerWeights& l, const MixerHeads& heads,
+                  bool split = false, bool draft = false) {
+  DeviceLayer d;
+  d.linear = l.linear;
+  d.heads = heads;
+  d.mixer_split = split;
+  d.hc_attn = Mixer(l.hc_attn, !draft && KeepsMixer(l.hc_attn, l));
+  d.hc_ffn = Mixer(l.hc_ffn, !draft && KeepsMixer(l.hc_ffn, l));
+  // Projections of one input are stacked into one GEMM where the
+  // quantization allows: Q8_0 (the unsloth control) and the GSQ-RCO dense
+  // formats, which store attention and SSM projections per tensor, so
+  // only same-type groups stack. Others stay separate.
+  const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
+    const core::GgmlType type = (*parts.begin())->type;
+    const bool quantized =
+        qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
     for (const TensorRef* t : parts) {
-      if (t->empty() || t->format_state != nullptr ||
-          t->type != core::GgmlType::kBF16 || t->experts != 1 ||
-          t->cols != (*parts.begin())->cols || t->cols % 32 != 0) {
+      if (t->empty() || t->format_state != nullptr || t->type != type ||
+          t->cols != (*parts.begin())->cols || !quantized) {
         return false;
       }
     }
     return true;
+  };
+  if (split && l.linear) {
+    SplitLinear(l, d);
+  } else if (split) {
+    SplitAttention(l, d);
+  } else if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
+    d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
+  } else if (l.linear && Halvable({&l.ssm_qkv, &l.ssm_gate})) {
+    d.ssm_in = HalfProjection({&l.ssm_qkv, &l.ssm_gate});
+  } else {
+    d.ssm_qkv = Projection(l.ssm_qkv);
+    d.ssm_gate = Projection(l.ssm_gate);
   }
-
-  /// Projection(), or HalfProjection() for a BF16 one. The upload hint
-  /// (shared-expert placement) applies to Projection() only; F16 rows are
-  /// one host allocation like the other F16 stacks.
-  DeviceTensor DenseProjection(const TensorRef& t,
-                               const qx::UploadHint& hint = {}) {
-    return Halvable({&t}) ? HalfProjection({&t}) : Projection(t, hint);
-  }
-
-  /// `split` loads this rank's heads of the GDN or attention block (`heads`
-  /// are then this rank's) and its share of the experts. The target verifies
-  /// what a `draft` block proposes, so its mixers need not run as stored.
-  DeviceLayer Layer(const LayerWeights& l, const MixerHeads& heads,
-                    bool split = false, bool draft = false) {
-    DeviceLayer d;
-    d.linear = l.linear;
-    d.heads = heads;
-    d.mixer_split = split;
-    d.hc_attn = Mixer(l.hc_attn, !draft && KeepsMixer(l.hc_attn, l));
-    d.hc_ffn = Mixer(l.hc_ffn, !draft && KeepsMixer(l.hc_ffn, l));
-    // Projections of one input are stacked into one GEMM where the
-    // quantization allows: Q8_0 (the unsloth control) and the GSQ-RCO dense
-    // formats, which store attention and SSM projections per tensor, so
-    // only same-type groups stack. Others stay separate.
-    const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
-      const core::GgmlType type = (*parts.begin())->type;
-      const bool quantized =
-          qwen4exp_mmq_moe_gated_type(static_cast<int>(type)) != 0;
-      for (const TensorRef* t : parts) {
-        if (t->empty() || t->format_state != nullptr || t->type != type ||
-            t->cols != (*parts.begin())->cols || !quantized) {
-          return false;
-        }
-      }
-      return true;
-    };
-    if (split && l.linear) {
-      SplitLinear(l, d);
-    } else if (split) {
-      SplitAttention(l, d);
-    } else if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
-      d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
-    } else if (l.linear && Halvable({&l.ssm_qkv, &l.ssm_gate})) {
-      d.ssm_in = HalfProjection({&l.ssm_qkv, &l.ssm_gate});
+  if (!split) {
+    d.ssm_conv1d = Copy(l.ssm_conv1d);
+    if (l.linear) {
+      d.ssm_alpha_beta = Stack({&l.ssm_alpha, &l.ssm_beta}, true);
+    }
+    d.ssm_dt = Copy(l.ssm_dt);
+    d.ssm_a = Copy(l.ssm_a);
+    d.ssm_norm = Copy(l.ssm_norm);
+    d.ssm_out = DenseProjection(l.ssm_out);
+    if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
+      d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
+    } else if (!l.linear && Halvable({&l.attn_q, &l.attn_k, &l.attn_v})) {
+      d.attn_qkv = HalfProjection({&l.attn_q, &l.attn_k, &l.attn_v});
     } else {
-      d.ssm_qkv = Projection(l.ssm_qkv);
-      d.ssm_gate = Projection(l.ssm_gate);
+      d.attn_q = Projection(l.attn_q);
+      d.attn_k = Projection(l.attn_k);
+      d.attn_v = Projection(l.attn_v);
     }
-    if (!split) {
-      d.ssm_conv1d = Copy(l.ssm_conv1d);
-      if (l.linear) {
-        d.ssm_alpha_beta = Stack({&l.ssm_alpha, &l.ssm_beta}, true);
-      }
-      d.ssm_dt = Copy(l.ssm_dt);
-      d.ssm_a = Copy(l.ssm_a);
-      d.ssm_norm = Copy(l.ssm_norm);
-      d.ssm_out = DenseProjection(l.ssm_out);
-      if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
-        d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
-      } else if (!l.linear && Halvable({&l.attn_q, &l.attn_k, &l.attn_v})) {
-        d.attn_qkv = HalfProjection({&l.attn_q, &l.attn_k, &l.attn_v});
-      } else {
-        d.attn_q = Projection(l.attn_q);
-        d.attn_k = Projection(l.attn_k);
-        d.attn_v = Projection(l.attn_v);
-      }
-      d.attn_out = DenseProjection(l.attn_out);
-    }
-    d.attn_q_norm = Copy(l.attn_q_norm);
-    d.attn_k_norm = Copy(l.attn_k_norm);
-    d.indexer_q = Projection(l.indexer_q);
-    d.indexer_k = Projection(l.indexer_k);
-    d.indexer_q_norm = Copy(l.indexer_q_norm);
-    d.indexer_k_norm = Copy(l.indexer_k_norm);
-    d.ple_key = Projection(l.ple_key);
-    d.ple_value = Projection(l.ple_value);
-    d.ple_norm_key = Copy(l.ple_norm_key);
-    d.ple_norm_query = Copy(l.ple_norm_query);
-    d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router = Stack({&l.router, &l.shexp_gate_inp});
-    constexpr qx::UploadHint kShared{.beside_routed_experts = true};
-    if (split) {
-      d.ffn_gate_exps = ExpertRows(l.ffn_gate_exps);
-      d.ffn_up_exps = ExpertRows(l.ffn_up_exps);
-      d.ffn_down_exps = ExpertColumns(l.ffn_down_exps);
-    } else {
-      d.ffn_gate_exps = Projection(l.ffn_gate_exps);
-      d.ffn_up_exps = Projection(l.ffn_up_exps);
-      d.ffn_down_exps = Projection(l.ffn_down_exps);
-    }
-    if (!split || !SplitSharedExpert(l, d)) {
-      d.shexp_gate = DenseProjection(l.shexp_gate, kShared);
-      d.shexp_up = DenseProjection(l.shexp_up, kShared);
-      d.shexp_down = DenseProjection(l.shexp_down, kShared);
-    }
-    d.nextn_enorm = Copy(l.nextn_enorm);
-    d.nextn_hnorm = Copy(l.nextn_hnorm);
-    SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding,
-                       d.nextn_fc_hidden);
-    if (!l.nextn_fc_embedding.empty()) {
-      d.nextn_fc_embedding = Projection(l.nextn_fc_embedding);
-      d.nextn_fc_hidden = Projection(l.nextn_fc_hidden);
-    }
-    d.nextn_head = Mixer(l.nextn_head);
-    return d;
+    d.attn_out = DenseProjection(l.attn_out);
   }
+  d.attn_q_norm = Copy(l.attn_q_norm);
+  d.attn_k_norm = Copy(l.attn_k_norm);
+  d.indexer_q = Projection(l.indexer_q);
+  d.indexer_k = Projection(l.indexer_k);
+  d.indexer_q_norm = Copy(l.indexer_q_norm);
+  d.indexer_k_norm = Copy(l.indexer_k_norm);
+  d.ple_key = Projection(l.ple_key);
+  d.ple_value = Projection(l.ple_value);
+  d.ple_norm_key = Copy(l.ple_norm_key);
+  d.ple_norm_query = Copy(l.ple_norm_query);
+  d.ple_norm_conv = Copy(l.ple_norm_conv);
+  d.ple_conv1d = Copy(l.ple_conv1d);
+  d.router = Stack({&l.router, &l.shexp_gate_inp});
+  constexpr qx::UploadHint kShared{.beside_routed_experts = true};
+  if (split) {
+    d.ffn_gate_exps = ExpertRows(l.ffn_gate_exps);
+    d.ffn_up_exps = ExpertRows(l.ffn_up_exps);
+    d.ffn_down_exps = ExpertColumns(l.ffn_down_exps);
+  } else {
+    d.ffn_gate_exps = Projection(l.ffn_gate_exps);
+    d.ffn_up_exps = Projection(l.ffn_up_exps);
+    d.ffn_down_exps = Projection(l.ffn_down_exps);
+  }
+  if (!split || !SplitSharedExpert(l, d)) {
+    d.shexp_gate = DenseProjection(l.shexp_gate, kShared);
+    d.shexp_up = DenseProjection(l.shexp_up, kShared);
+    d.shexp_down = DenseProjection(l.shexp_down, kShared);
+  }
+  d.nextn_enorm = Copy(l.nextn_enorm);
+  d.nextn_hnorm = Copy(l.nextn_hnorm);
+  SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding, d.nextn_fc_hidden);
+  if (!l.nextn_fc_embedding.empty()) {
+    d.nextn_fc_embedding = Projection(l.nextn_fc_embedding);
+    d.nextn_fc_hidden = Projection(l.nextn_fc_hidden);
+  }
+  d.nextn_head = Mixer(l.nextn_head);
+  return d;
+}
 
-  Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
-                 std::uint32_t trunk_shards, const MixerHeads& heads) {
-    Uploaded u;
-    u.token_embd = CopyAsQ8_0(w.token_embd);
-    const bool tied =
-        w.output.format_state == nullptr && w.output.data == w.token_embd.data;
-    const bool q6k_head = !tied && w.output.format_state == nullptr &&
-                          w.output.type == core::GgmlType::kQ6_K;
-    if (q6k_head) {
-      u.output_q6k = Copy(w.output);
-    }
-    // A BF16 head scores every target row as stored; only drafters read the
-    // Q8_0 copy in output(), and the target verifies what they propose.
-    const bool bf16_head = !tied && w.output.format_state == nullptr &&
-                           w.output.type == core::GgmlType::kBF16;
-    if (bf16_head) {
-      u.output_bf16 = Projection(w.output);
-    }
-    // A Q6_K head is projected in its own bytes (Executor::HeadQ6K), and
-    // DFlash2 reads those; only the MTP draft step reads Q8_0 head rows (its
-    // draft tables and prefix), so without MTP output() is the Q6_K head
-    // itself.
-    u.output = tied                         ? u.token_embd
-               : q6k_head && mtp == nullptr ? u.output_q6k
-               : w.output.format_state == nullptr
-                   ? CopyAsQ8_0(w.output, /*bf16=*/true)
-                   : Projection(w.output);
-    u.hc_head = Mixer(w.hc_head, !w.layers.empty() &&
-                                     KeepsMixer(w.hc_head, w.layers.front()));
-    u.layers.reserve(w.layers.size());
-    for (const auto& l : w.layers) {
-      u.layers.push_back(Layer(l, heads, Splitting()));
-      if (!ok) {
-        return u;
-      }
-    }
-    if (mtp != nullptr) {
-      shard_base = trunk_shards;
-      // The draft block's K/V catch-up reads a slice of the F16 rows.
-      drop_half_rows = false;
-      u.mtp = Layer(mtp->block, MixerHeads::All(w.config), /*split=*/false,
-                    /*draft=*/true);
-    }
-    return u;
+Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
+               std::uint32_t trunk_shards, const MixerHeads& heads) {
+  Uploaded u;
+  u.token_embd = CopyAsQ8_0(w.token_embd);
+  const bool tied =
+      w.output.format_state == nullptr && w.output.data == w.token_embd.data;
+  const bool q6k_head = !tied && w.output.format_state == nullptr &&
+                        w.output.type == core::GgmlType::kQ6_K;
+  if (q6k_head) {
+    u.output_q6k = Copy(w.output);
   }
+  // A BF16 head scores every target row as stored; only drafters read the
+  // Q8_0 copy in output(), and the target verifies what they propose.
+  const bool bf16_head = !tied && w.output.format_state == nullptr &&
+                         w.output.type == core::GgmlType::kBF16;
+  if (bf16_head) {
+    u.output_bf16 = Projection(w.output);
+  }
+  // A Q6_K head is projected in its own bytes (Executor::HeadQ6K), and
+  // DFlash2 reads those; only the MTP draft step reads Q8_0 head rows (its
+  // draft tables and prefix), so without MTP output() is the Q6_K head
+  // itself.
+  u.output = tied                         ? u.token_embd
+             : q6k_head && mtp == nullptr ? u.output_q6k
+             : w.output.format_state == nullptr
+                 ? CopyAsQ8_0(w.output, /*bf16=*/true)
+                 : Projection(w.output);
+  u.hc_head = Mixer(
+      w.hc_head, !w.layers.empty() && KeepsMixer(w.hc_head, w.layers.front()));
+  u.layers.reserve(w.layers.size());
+  for (const auto& l : w.layers) {
+    u.layers.push_back(Layer(l, heads, Splitting()));
+    if (!ok) {
+      return u;
+    }
+  }
+  if (mtp != nullptr) {
+    shard_base = trunk_shards;
+    // The draft block's K/V catch-up reads a slice of the F16 rows.
+    drop_half_rows = false;
+    u.mtp = Layer(mtp->block, MixerHeads::All(w.config), /*split=*/false,
+                  /*draft=*/true);
+  }
+  return u;
+}
 };
 
 /// Whether `w` can be split as `partition` asks: a supported qwen4exp

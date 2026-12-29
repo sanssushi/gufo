@@ -1180,11 +1180,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
             half_only || no_f32 ? nullptr : mixed,
             static_cast<__half*>(s_.x_half),
             half_only || !q8t_copy ? nullptr : s_.x_q8t, inject, n_tokens,
-            c.hidden_size, c.hc_low_rank, stream_,
-            HalfStride(c.hidden_size), XnHalfPad());
+            c.hidden_size, c.hc_low_rank, stream_, HalfStride(c.hidden_size),
+            XnHalfPad());
       } else {
-        const WeightType up_type =
-            m.up.type == GgmlType::kBF16 ? WeightType::kBF16 : WeightType::kQ8_0;
+        const WeightType up_type = m.up.type == GgmlType::kBF16
+                                       ? WeightType::kBF16
+                                       : WeightType::kQ8_0;
         fused_ok = HcMixF16Gemm(
             m.up.data, reinterpret_cast<const __half*>(s_.hc_gate), s_.xn_half,
             fused_inject && !inject_done ? m.inject.data : nullptr,
