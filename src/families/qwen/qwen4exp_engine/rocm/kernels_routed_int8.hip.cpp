@@ -219,16 +219,11 @@ __launch_bounds__(256) __global__
             const float sum = l % 2 == 0 ? pair.y : pair.w;
             const auto products = static_cast<float>(c[l]);
             float& value = acc[rt][j][l];
-            // The empty statement keeps fast math from regrouping the factors.
-            if (j % kMmqTiles == 0) {
-              float scaled = step * products;
-              asm("" : "+v"(scaled));
-              value = __builtin_fmaf(scaled, scale[rt], value);
-              value = __builtin_fmaf(sum, minimum[rt], value);
-            } else {
-              value = __builtin_fmaf(sum, minimum[rt], value);
-              value = __builtin_fmaf(step * scale[rt], products, value);
-            }
+            // Match the pinned mmq tile chain: (products * weight scale)
+            // times the activation step, then the minimum's term.
+            const float scaled = __fmul_rn(products, scale[rt]);
+            value = __fmaf_rn(scaled, step, value);
+            value = __fmaf_rn(minimum[rt], sum, value);
           }
         }
       }
