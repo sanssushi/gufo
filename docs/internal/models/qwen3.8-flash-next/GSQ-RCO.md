@@ -16,7 +16,8 @@ gufo runs three Qwen3.8-Flash-Next targets: ISTA-DASLab GSQ-RCO IQ3_XXS
 weight) and unsloth UD-IQ4_XS ("iq4-xs"). All three support the same features as
 unsloth UD-Q4_K_XL ("q4"): AR and MTP generation (with the shared Q8_0 MTP
 sidecar), image input (BF16 mmproj sidecar), the chat template, graph capture,
-batched sessions and serving modes.
+batched sessions (up to 16 concurrent requests with MTP and host LoRA) and
+serving modes.
 
 MTP token generation at a 32768-token context measures the multi-row
 verification forward pass when prompt-lookup drafts bypass the neural draft
@@ -94,7 +95,8 @@ decode passes of up to eight rows. A separate stream reads up to 12 MiB of
 the SSM or dense attention output projection and up to 4 MiB of each
 mixer down projection. Sparse attention skips the output-and-mixer
 prefetch; the next layer's mixer down projection can still be prefetched
-after the MoE. Prefill does not queue these reads, and each decode pass
+after the MoE, and the draft layer prefetches its draft head's sketch
+when it has one. Prefill does not queue these reads, and each decode pass
 joins the stream before the pass or its graph capture ends.
 
 Decode-sized target head passes can be screened: `ScreenPlan` gives each
@@ -124,7 +126,8 @@ lone prefill passes. Both sets reserve padded BF16 mixer norm rows when needed
 and share the fixed zero expert IDs used by decode. Wide scratch is released
 before decoding and when the runner becomes idle.
 Custom attention, SSM and MoE stages receive the F32 mixer output even when
-the default path can use F16 rows alone. LoRA adapters use the shared
+the default path can use F16 rows alone. Packed prompt prefill carries the
+inject weight type through the stage seam. LoRA adapters use the shared
 target-pass structures (`LoraBatch`/`LoraRun`, `AddLoraRows`/`AddLoraSlots`)
 across adapter scales; a layer with mixer-input or adapter-output updates
 keeps the separate projection or output path so the adapter update lands
@@ -201,6 +204,8 @@ Facts that shape the implementation:
 
 `src/families/qwen/qwen4exp_model/weights.cpp`:
 
+- Tensor dimensions read from GGUF drop trailing singleton axes while
+  keeping at least rank 2.
 - `FormatOf` maps each type to its block geometry (elements and bytes):
   Q5_0 {32,22}, Q2_0 {64,18}, IQ2_XXS {256,66}, IQ2_XS {256,74}, IQ2_S {256,82},
   IQ3_XXS {256,98}, IQ3_S {256,110}, IQ4_XS {256,136}. The values duplicate
@@ -335,9 +340,15 @@ vendored code is re-imported (see "Vendored-code obligations").
 - Wide batches also use MMQ: `mul_mat_q_case` instantiations plus the
   type-generic `qwen4exp_mmq_moe_raw` and `qwen4exp_mmq_moe_pair_unique` in
   `qwen4exp_mmq.hip.cpp`. The routed tile width comes from
-  `qwen4exp_mmq_routed_tile_cols_for_counts`; `kPanel 32` is the measured
-  optimum. A smaller width costs more than a larger one, because each column
-  tile streams and re-decodes a full slice of a weight row.
+  `qwen4exp_mmq_routed_tile_cols_for_counts` for the standard formats and
+  `qwen4exp_mmq_low_bit_tile_cols_for_counts` for a layer with a low-bit
+  expert; `kPanel 32` is the measured optimum. A smaller width costs more
+  than a larger one, because each column tile streams and re-decodes a full
+  slice of a weight row.
+- `RouteHints` takes the layer pointer and low-bit flag and shares one tile
+  map with upstream's INT8 Q4_K prefill expert route
+  (`Int8Experts`/`RoutedInt8Q4K`) when all three expert projections are
+  Q4_K. The GSQ mixes keep their F16-tile and MMQ routes.
 - Short Q4_K and Q5_K routed F16 tiles unpack the scale and minimum fields
   directly from the three fixed GGUF header words. The 128-row paired
   gate/up tiles use the register-resident decoder for those formats.
@@ -721,6 +732,10 @@ branch on a SwiGLU input.
 
 ### Multi-session batched decode (more than 8 rows)
 
+Batched decode admits up to 16 concurrent sessions with MTP and host LoRA.
+When every session's position lies on the same side of the sparse-attention
+budget, their attention runs in one launch per kernel; sessions spanning both
+sides keep the per-session launches.
 Non-Q8_0 adapter projections keep the eight-row MMVQ waves
 (`MMVQ_MAX_BATCH_SIZE = kDecodeRows = 8`). The adapter's quantized formats
 quantize the whole activation batch once and run every full group in one
@@ -763,12 +778,12 @@ Breaking any of them silently breaks session or audit replay.
 
 - Operator tests compare each type and role (dense, routed, paired, gated,
   head, embedding) exactly against F64 references computed by CPU
-  dequantization. The `qwen4exp.*` ctest suites contain 24 HIP suites: 17
+  dequantization. The `qwen4exp.*` ctest suites contain 25 HIP suites: 17
   operator suites (`mtp_ops`, `head_screen`, `q6k_head_screen`, `blaslt_ops`,
   `hc_mix_ops`, `hc_route_ops`, `gdn_ops`, `attention_ops`,
   `moe_epilogue_ops`, `moe_ids_ops`, `projection_ops`, `routed_wmma_ops`,
   `routed_vec_ops`, `select_ops`, `snapshot_copy`, `verification_sampling`,
-  `wide_verification`), plus `dflash2_ops`, `decode_graph`,
+  `wide_verification`), plus `decode_batch`, `dflash2_ops`, `decode_graph`,
   `invalid_expert_routing` and the four `decode_expert_rows_{640,512,320,256}`
   cases. The 14 CPU suites are `runner_options`, `weight_source`,
   `mtp_format_reject`, `continuation_layout`, `image_context`, `ngram`,
@@ -814,6 +829,11 @@ Breaking any of them silently breaks session or audit replay.
   the CPU-expanded reference (`CheckDecodeGemv`), including the batched BF16
   wide groups against explicit eight-row chunks and scalar rows at 9-64 rows
   with odd M, tail K, subnormal weights, output guards and graph replay.
+- Batched decode: `decode_batch` pins 16-session logits equal to batches of
+  8, 4 and 1 across prompts below, at and above the sparse-attention budget,
+  and pins batched attention logits and state equal to the per-session
+  launches; a batch mixing both sides of the budget keeps the per-session
+  route.
 - In-pass prefill checkpoints: a checkpoint captured at any prefix of a
   prefill pass equals a pass ending at that prefix — recurrent state,
   rolling convolution and PLE history, attention query grouping (including
@@ -1000,7 +1020,10 @@ Breaking any of them silently breaks session or audit replay.
   `MoeEpilogueVec4 + HcCombine`. The combine's square-sum and gamma-scale
   multiplies use the same pinned `__fmaf_rn`/`__fmul_rn` form in the
   deferred (`kPrior`) and separate paths; a split form diverges at Q8
-  rounding boundaries in this compilation context. The
+  rounding boundaries in this compilation context. The F32-row combine
+  (`HcCombineMoeF32`) takes the full upstream seam (`prior`/`inject` outputs,
+  BF16 residual rows, padded norm and expert row stride) and keeps the
+  pinned F32 arithmetic. The
   routed SwiGLU-in-down-quantize codes are bit-identical to `SwigluKernel`
   followed by the plain entry for all fourteen routed formats
   (`CheckSiluDownMmq`). The grouped gated vector's IQ2/IQ3 fragment reuse
@@ -1047,9 +1070,10 @@ Breaking any of them silently breaks session or audit replay.
 - Greedy token-only MTP proposals can use a two-bit sketch of the copied
   Q4_K prefix. Rows within the sketch's score margin are rescored with the
   dense Q4_K dot product; the tail contributes sketch scores to proposal
-  confidence. Candidate-list requests use the dense head. A greedy request
-  decoding alone uses a 0.75 confidence gate; the ordinary greedy gate is
-  0.85.
+  confidence. Extension table rows that carry a sketch are scored against
+  the largest sketch logit of both the prefix and the table. Candidate-list
+  requests use the dense head. A greedy request decoding alone uses a 0.75
+  confidence gate; the ordinary greedy gate is 0.85.
 - Determinism: at depth 32768 the completion SHA-256 is
   `d856f78e53b98c09031ee55f8a76ba0b49acde5e1186a8330e007361cfd73b57`.
   MTP uses 8 cycles, with 120 drafted and accepted tokens and 110 prompt
@@ -1069,7 +1093,7 @@ From a clone with the iq3-xxs, iq3-s, iq4-xs and q4 GGUFs:
 # Tests (RelWithDebInfo + assertions)
 cmake --preset gpu-test && cmake --build --preset gpu-test
 ctest --preset gpu-full -R '^qwen38_flash_next\.' --output-on-failure   # 13 suites
-ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 38 suites
+ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 39 suites
 ctest --preset gpu-full -R 'ggml_dequant_test|ggml_gemm_parity_test|qwen_gemm_route_test'
 # In-pass checkpoint suite (needs the model and MTP shard paths):
 QWEN38_FLASH_NEXT_MODEL=FIRST.gguf QWEN38_FLASH_NEXT_MTP_MODEL=MTP.gguf \
@@ -1117,10 +1141,10 @@ lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Candidate/main pairs | Best |
 | --- | --- | --- | ---: |
-| AR | pp2048, d32768 | `-0.59%`, `-0.25%` | -0.25% |
-| AR | tg128, d32768 | `-0.43%`, `-0.40%` | -0.40% |
-| MTP | pp2048, d32768 | `-0.97%`, `+2.96%` | +2.96% |
-| MTP | tg128, d32768 | `+0.11%`, `-0.81%` | +0.11% |
+| AR | pp2048, d32768 | `-1.58%`, `-0.25%` | -0.25% |
+| AR | tg128, d32768 | `+0.24%`, `-0.27%` | +0.24% |
+| MTP | pp2048, d32768 | `-0.60%`, `-0.54%` | -0.54% |
+| MTP | tg128, d32768 | `-0.20%`, `-0.06%` | -0.06% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1142,33 +1166,33 @@ slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -6.97% | -13.61% | -0.50% |
-| AR | pp2048, d32768 | -8.08% | -7.84% | -6.71% |
-| AR | tg128, d0 | -0.42% | -11.77% | +1.11% |
-| AR | tg128, d32768 | -0.12% | -11.23% | +2.09% |
-| MTP | pp2048, d0 | -13.39% | -9.76% | -2.04% |
-| MTP | pp2048, d32768 | -7.42% | -7.70% | -6.61% |
-| MTP | tg128, d0 | -6.96% | -18.74% | +14.11% |
-| MTP | tg128, d32768 | +0.45% | -5.38% | -5.12% |
+| AR | pp2048, d0 | -8.08% | -6.97% | -4.47% |
+| AR | pp2048, d32768 | -7.24% | -8.29% | -6.86% |
+| AR | tg128, d0 | -0.70% | -12.82% | +0.46% |
+| AR | tg128, d32768 | +0.27% | -12.21% | +0.48% |
+| MTP | pp2048, d0 | -2.89% | -9.59% | +7.19% |
+| MTP | pp2048, d32768 | -6.92% | -7.83% | -6.81% |
+| MTP | tg128, d0 | -6.58% | -20.62% | +12.26% |
+| MTP | tg128, d32768 | +0.35% | -5.46% | -6.19% |
 
-At depth 32768 the AR decode cells are 0.12% below Q4 for IQ3_XXS, 11.23%
-below for IQ3_S and 2.09% above for IQ4_XS. MTP decode is 0.45% above Q4 for
-IQ3_XXS, 5.38% below for IQ3_S and 5.12% below for IQ4_XS. AR prefill is
-8.08% (IQ3_XXS), 7.84% (IQ3_S) and 6.71% (IQ4_XS) below Q4; MTP prefill is
-7.42%, 7.70% and 6.61% below. The deep MTP cells time the multi-row
+At depth 32768 the AR decode cells are 0.27% above Q4 for IQ3_XXS, 12.21%
+below for IQ3_S and 0.48% above for IQ4_XS. MTP decode is 0.35% above Q4 for
+IQ3_XXS, 5.46% below for IQ3_S and 6.19% below for IQ4_XS. AR prefill is
+7.24% (IQ3_XXS), 8.29% (IQ3_S) and 6.86% (IQ4_XS) below Q4; MTP prefill is
+6.92%, 7.83% and 6.81% below. The deep MTP cells time the multi-row
 verification forward because the copied prompt-lookup proposals bypass the
 draft head.
 The depth-32768 cells are same-state bracket pairs in the fast host state,
-where the Q4 control reads about 1599-1632 t/s in AR prefill, 32.8-33.1 t/s
-in AR decode, 1565-1579 t/s in MTP prefill and 131.9-132.8 t/s in MTP
+where the Q4 control reads about 1625-1631 t/s in AR prefill, 33.4-33.5 t/s
+in AR decode, 1569-1580 t/s in MTP prefill and 132.0-132.8 t/s in MTP
 decode. The slower state drops the Q4 control by up to a fifth while the
 target lanes move less, so a pair that spans both states is not comparable.
 IQ4_XS measurements describe a separate quantization and carry no parity
 threshold.
 
-The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 0.12% and 11.23%
-below Q4, AR prefill 8.08% and 7.84% below, MTP prefill 7.42% and 7.70%
-below, and MTP decode 0.45% above and 5.38% below. In the
+The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 0.27% above and
+12.21% below Q4, AR prefill 7.24% and 8.29% below, MTP prefill 6.92% and
+7.83% below, and MTP decode 0.35% above and 5.46% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1230,7 +1254,7 @@ hyper-connection chain described under Decode.
   BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
   2-32 rows (117 GB/s at one token) while the same bytes run at
   150-190 GB/s in the up projection. At depth 32768 the IQ3_S and IQ3_XXS
-  deep MTP decode cells sit 2.69% below and 0.18% above Q4. IQ4_NL reads
+  deep MTP decode cells sit 5.46% below and 0.35% above Q4. IQ4_NL reads
   each expert's K=640 weights once per two-token wave and measures about
   twice the IQ3_XXS Q2_0 down, which uses four-token waves.
 - A shared expert with quantized weights runs on the side stream beside the
