@@ -16,8 +16,8 @@ gufo runs three Qwen3.8-Flash-Next targets: ISTA-DASLab GSQ-RCO IQ3_XXS
 weight) and unsloth UD-IQ4_XS ("iq4-xs"). All three support the same features as
 unsloth UD-Q4_K_XL ("q4"): AR and MTP generation (with the shared Q8_0 MTP
 sidecar), image input (BF16 mmproj sidecar), the chat template, graph capture,
-batched sessions (up to 16 concurrent requests with MTP and host LoRA) and
-serving modes.
+batched sessions (up to 16 concurrent requests with MTP, host LoRA and
+mixed stock/steered passes) and serving modes.
 
 MTP token generation at a 32768-token context measures the multi-row
 verification forward pass when prompt-lookup drafts bypass the neural draft
@@ -98,6 +98,12 @@ prefetch; the next layer's mixer down projection can still be prefetched
 after the MoE, and the draft layer prefetches its draft head's sketch
 when it has one. Prefill does not queue these reads, and each decode pass
 joins the stream before the pass or its graph capture ends.
+Models whose trunk projections carry C11/C12 copies and whose experts run
+the one-launch Q8_0 route (Qwen4 UD-Q8_K_XL) record a captured decode step
+as a `StepPlan` (`step_reader.{hpp,cpp}`, `kernels_step_reader.hip.cpp`):
+the step's `StepMark` counters report launch progress and a side-stream
+reader loads its weights into the last-level cache ahead of the launches.
+GSQ mixes do not meet `StepReaderCovers` and use the MALL prefetch path.
 
 Decode-sized target head passes can be screened: `ScreenPlan` gives each
 row its top count, span, allowed-token mask and penalty bound, and the
@@ -110,7 +116,10 @@ pass. A planar Q8_0 head screens through
 `qwen4exp_mmq_q6_Kp_screen_head_preq`.
 The Q6_K layout covers gfx1151 with 32-lane warps, 2048 columns, at least
 256 rows in multiples of 8 and 128-byte alignment; other heads keep the
-dense unscreened path.
+dense unscreened path. A BF16 GGUF output head keeps its stored rows for
+target scoring (`HeadBF16`, `qwen4exp_mmq_bf16_head_sketch`/screen/rows),
+with the Q8_0 copy reserved for drafters; Q6_K heads keep the planar
+Q6_K path.
 
 Eligible narrow decode passes fuse the router projection with expert
 selection, the sparse indexer projections with key updates and pooling, and
@@ -468,6 +477,10 @@ vendored code is re-imported (see "Vendored-code obligations").
   the MTP drafter) never share live quantized activations.
 - Q6_K is fully supported by the adapter (`WeightType::kQ6_K = 14`; the
   MMVQ, MMQ and gated cases exist).
+- `DecodeQuantSub16` folds the Q6_K and Q3_K biases with two-op carry-free
+  SWAR subtraction (`SubU6Bias32`, `SubU3Bias4`); Q2_0 and the IQ2/IQ3 grid
+  sign masks use the general `SubBytes` helper. The decoded bytes match the
+  per-byte two's-complement form.
 - Wide dense GEMMs (prefill): `DenseF16GEMMKernel` decodes the k-quant/IQ
   weights into F16 and feeds the shared LDS/WMMA path used by Q8_0
   (`DenseQuantF16Gemm`). The Q4_K and Q5_K scale and minimum fields decode
@@ -592,8 +605,9 @@ vendored code is re-imported (see "Vendored-code obligations").
   exact `ushort4` loads and activations with `float4` loads, and accumulates
   through one pinned per-output FMA chain.
 - 16-bit few-row long-K GEMVs (the BF16 `hc` down projection at [320,
-  10240]): `SmallGemmWideKernel` computes two weight rows per wave (m ≤ 512,
-  k ≥ 8192, 1-8 tokens) with its own eight-element lane partition. With four
+  10240]): `SmallGemmWideKernel` computes two weight rows per wave
+  (320 ≤ m ≤ 512, k ≥ 8192, 1-8 tokens) with its own eight-element lane
+  partition. With four
   rows per wave, the 320-row shape leaves too few resident waves; two rows
   raise cold-cache throughput from 82 to 116 GB/s. The control's Q8_0 `hc`
   down projection keeps its specialized `qfn_q8_hc_down` path. A batch wider
@@ -607,7 +621,8 @@ vendored code is re-imported (see "Vendored-code obligations").
   through `Materialize` at every token width, so single-width, grouped and
   eight-row outputs keep the same bytes. A generic whole-width `SmallGemm`
   call uses a different four-element lane partition and is not
-  byte-equivalent.
+  byte-equivalent; Qwen4's 256-row BF16 mixer down projection stays on the
+  generic `SmallGemm`, whose bytes match the packed C12 fused mixer.
 
 ### Stacked attention and SSM projections
 
@@ -712,6 +727,11 @@ Three fused paths accept BF16 weights, where UD-Q4_K_XL stores Q8_0:
   projections take the F16 route (K-quant/IQ or Q8_0). The F16 rows are
   written in every eligible layer and `half_src_` records their source; a
   Q8_0 consumer's tiled Q8 copy is written when it exists.
+- Packed BF16 mixers (`DeviceTensor::packed`, 12.25-bit `c12` rows with
+  their side blocks) apply to the Qwen4 2048x256 geometry (`KeepsMixer`/
+  `HcMixTakesC12`), where the fused mixer, down/up projections and
+  `DenseC12` read the packed copy. GSQ's 2560x320 BF16 mixers keep their
+  stored F16-staged block routes described above.
 - The BF16 hyper-connection weights are within |w| ≤ 8.56, so F16 staging
   cannot overflow. 823 of 640 million values are below 6.1e-8 and flush to
   zero in F16 staging, contributing less than 5e-5; this is accepted.
@@ -733,6 +753,12 @@ branch on a SwiGLU input.
 ### Multi-session batched decode (more than 8 rows)
 
 Batched decode admits up to 16 concurrent sessions with MTP and host LoRA.
+Stock and steered requests also share one decode pass: `SupportsMixedSteering`
+admits steering-only adapters with distinct sites on one device without an
+output hook, `ForwardBatchImpl` uploads one coefficient per token, and the
+combines and fused Q8_0 mixer apply that row's coefficient while zero leaves
+the row unsteered. `ReadLoraStatus` checks the F32 head input for non-finite
+rows before the screened bound.
 When every session's position lies on the same side of the sparse-attention
 budget, their attention runs in one launch per kernel; sessions spanning both
 sides keep the per-session launches.
@@ -776,11 +802,15 @@ These are the contracts that keep results reproducible. *Pinned* means
 enforced by a test or by an arithmetic form that must not change.
 Breaking any of them silently breaks session or audit replay.
 
+- Mixed steering: stock and steered rows in one decode batch keep their own
+  steering coefficients; a zero coefficient leaves the row unsteered, and a
+  non-finite head input is flagged before the screened bound.
 - Operator tests compare each type and role (dense, routed, paired, gated,
   head, embedding) exactly against F64 references computed by CPU
-  dequantization. The `qwen4exp.*` ctest suites contain 25 HIP suites: 17
-  operator suites (`mtp_ops`, `head_screen`, `q6k_head_screen`, `blaslt_ops`,
-  `hc_mix_ops`, `hc_route_ops`, `gdn_ops`, `attention_ops`,
+  dequantization. The `qwen4exp.*` ctest suites contain 27 HIP suites: 19
+  operator suites (`mtp_ops`, `head_screen`, `bf16_head_screen`,
+  `q6k_head_screen`, `blaslt_ops`, `hc_mix_ops`, `hc_route_ops`,
+  `step_reader`, `gdn_ops`, `attention_ops`,
   `moe_epilogue_ops`, `moe_ids_ops`, `projection_ops`, `routed_wmma_ops`,
   `routed_vec_ops`, `select_ops`, `snapshot_copy`, `verification_sampling`,
   `wide_verification`), plus `decode_batch`, `dflash2_ops`, `decode_graph`,
@@ -1093,7 +1123,7 @@ From a clone with the iq3-xxs, iq3-s, iq4-xs and q4 GGUFs:
 # Tests (RelWithDebInfo + assertions)
 cmake --preset gpu-test && cmake --build --preset gpu-test
 ctest --preset gpu-full -R '^qwen38_flash_next\.' --output-on-failure   # 13 suites
-ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 39 suites
+ctest --preset gpu-full -R '^qwen4exp\.' --output-on-failure             # 41 suites
 ctest --preset gpu-full -R 'ggml_dequant_test|ggml_gemm_parity_test|qwen_gemm_route_test'
 # In-pass checkpoint suite (needs the model and MTP shard paths):
 QWEN38_FLASH_NEXT_MODEL=FIRST.gguf QWEN38_FLASH_NEXT_MTP_MODEL=MTP.gguf \
@@ -1109,7 +1139,13 @@ cmake --preset release && cmake --build --preset release   # -> build/release/gu
   capture/replay, batched sessions and serving modes; focused flags exist for
   each area.
 - MTP audit: `gpu_probe --model FIRST_SHARD.gguf --prompt TEXT --mtp-model
-  MTP.gguf --mtp-audit` on iq3-xxs/iq3-s/q4/iq4-xs.
+  MTP.gguf --mtp-audit` on iq3-xxs/iq3-s/q4/iq4-xs. The scalar audit compares
+  uploaded projection bytes against independently encoded GGUF rows and scores
+  the full head in its stored format (`ProjectHead`: BF16, Q6_K or Q8_0);
+  draft-table rows compare against the full head plus the Q4_K draft prefix.
+- `qwen38_flash_next_text_lora_test` and the qwen4exp text-LoRA targets also
+  compile `mixed_steering_checks.cpp`, covering stock/steered decode batches
+  and per-token steering coefficients.
 - Reference probe: `gpu_probe --model … --prompt … --reference`.
 - Functional API baselines: `tests/functional/run.py --record-baseline`
   then compare; suites `discovery responses conversation batch
@@ -1141,10 +1177,10 @@ lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Candidate/main pairs | Best |
 | --- | --- | --- | ---: |
-| AR | pp2048, d32768 | `-1.58%`, `-0.25%` | -0.25% |
-| AR | tg128, d32768 | `+0.24%`, `-0.27%` | +0.24% |
-| MTP | pp2048, d32768 | `-0.60%`, `-0.54%` | -0.54% |
-| MTP | tg128, d32768 | `-0.20%`, `-0.06%` | -0.06% |
+| AR | pp2048, d32768 | `-1.66%`, `-0.15%` | -0.15% |
+| AR | tg128, d32768 | `-0.15%`, `-0.21%` | -0.15% |
+| MTP | pp2048, d32768 | `-1.07%`, `+0.62%` | +0.62% |
+| MTP | tg128, d32768 | `-0.22%`, `-1.60%` | -0.22% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1166,33 +1202,32 @@ slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -8.08% | -6.97% | -4.47% |
-| AR | pp2048, d32768 | -7.24% | -8.29% | -6.86% |
-| AR | tg128, d0 | -0.70% | -12.82% | +0.46% |
-| AR | tg128, d32768 | +0.27% | -12.21% | +0.48% |
-| MTP | pp2048, d0 | -2.89% | -9.59% | +7.19% |
-| MTP | pp2048, d32768 | -6.92% | -7.83% | -6.81% |
-| MTP | tg128, d0 | -6.58% | -20.62% | +12.26% |
-| MTP | tg128, d32768 | +0.35% | -5.46% | -6.19% |
+| AR | pp2048, d0 | -12.09% | -11.85% | -3.71% |
+| AR | pp2048, d32768 | -7.21% | -7.83% | -6.73% |
+| AR | tg128, d0 | -1.22% | -13.28% | +0.35% |
+| AR | tg128, d32768 | -0.12% | -12.43% | +0.33% |
+| MTP | pp2048, d0 | -12.90% | -9.99% | -3.13% |
+| MTP | pp2048, d32768 | -6.68% | -7.64% | -6.53% |
+| MTP | tg128, d0 | -8.13% | -20.84% | +12.38% |
+| MTP | tg128, d32768 | +0.44% | -5.48% | -6.56% |
 
-At depth 32768 the AR decode cells are 0.27% above Q4 for IQ3_XXS, 12.21%
-below for IQ3_S and 0.48% above for IQ4_XS. MTP decode is 0.35% above Q4 for
-IQ3_XXS, 5.46% below for IQ3_S and 6.19% below for IQ4_XS. AR prefill is
-7.24% (IQ3_XXS), 8.29% (IQ3_S) and 6.86% (IQ4_XS) below Q4; MTP prefill is
-6.92%, 7.83% and 6.81% below. The deep MTP cells time the multi-row
+At depth 32768 the AR decode cells are 0.12% below Q4 for IQ3_XXS, 12.43%
+below for IQ3_S and 0.33% above for IQ4_XS. MTP decode is 0.44% above Q4 for
+IQ3_XXS, 5.48% below for IQ3_S and 6.56% below for IQ4_XS. AR prefill is
+7.21% (IQ3_XXS), 7.83% (IQ3_S) and 6.73% (IQ4_XS) below Q4; MTP prefill is
+6.68%, 7.64% and 6.53% below. The deep MTP cells time the multi-row
 verification forward because the copied prompt-lookup proposals bypass the
 draft head.
 The depth-32768 cells are same-state bracket pairs in the fast host state,
-where the Q4 control reads about 1625-1631 t/s in AR prefill, 33.4-33.5 t/s
-in AR decode, 1569-1580 t/s in MTP prefill and 132.0-132.8 t/s in MTP
-decode. The slower state drops the Q4 control by up to a fifth while the
-target lanes move less, so a pair that spans both states is not comparable.
-IQ4_XS measurements describe a separate quantization and carry no parity
-threshold.
+where the Q4 control reads about 1624-1629 t/s in AR prefill, 33.6 t/s in AR
+decode, 1568-1576 t/s in MTP prefill and 132.7-133.6 t/s in MTP decode. The
+slower state drops the Q4 control by up to a fifth while the target lanes
+move less, so a pair that spans both states is not comparable. IQ4_XS
+measurements describe a separate quantization and carry no parity threshold.
 
-The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 0.27% above and
-12.21% below Q4, AR prefill 7.24% and 8.29% below, MTP prefill 6.92% and
-7.83% below, and MTP decode 0.35% above and 5.46% below. In the
+The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 0.12% below and
+12.43% below Q4, AR prefill 7.21% and 7.83% below, MTP prefill 6.68% and
+7.64% below, and MTP decode 0.44% above and 5.48% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1254,7 +1289,7 @@ hyper-connection chain described under Decode.
   BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
   2-32 rows (117 GB/s at one token) while the same bytes run at
   150-190 GB/s in the up projection. At depth 32768 the IQ3_S and IQ3_XXS
-  deep MTP decode cells sit 5.46% below and 0.35% above Q4. IQ4_NL reads
+  deep MTP decode cells sit 5.48% below and 0.44% above Q4. IQ4_NL reads
   each expert's K=640 weights once per two-token wave and measures about
   twice the IQ3_XXS Q2_0 down, which uses four-token waves.
 - A shared expert with quantized weights runs on the side stream beside the
@@ -1618,12 +1653,12 @@ re-imports must re-apply the recorded blocks.
 | --- | --- |
 | Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}` |
 | Loader | `src/families/qwen/qwen4exp_model/weights.cpp` (`FormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`), `src/runtime/hip/buffer_sink.hpp` (`BufferSink`, `CountingSink`, `TakeBuffers` walk) |
-| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/{qwen4exp_mmq.h, qwen4exp_mmq.hip.cpp, mmvq.hip.cpp, quantize.hip.cpp, q6k_head_screen.hip.cpp, q6k_planar.hpp}` |
+| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/{qwen4exp_mmq.h, qwen4exp_mmq.hip.cpp, mmvq.hip.cpp, quantize.hip.cpp, bf16_head_screen.hip.cpp, q6k_head_screen.hip.cpp, q6k_planar.hpp}` |
 | Vendored MMQ | `src/families/qwen/qwen4exp_mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
 | Shared decoders | `src/families/qwen/hip_common/quant_ops.hpp` (`DecodeQuantSub16`, IQ2/IQ3 grid-group decode) |
-| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/{executor.cpp, executor_layers.cpp, executor_passes.cpp, executor_screen.cpp}`, `engine_screen.cpp`, `screened_row.hpp`, `mask_builder.hpp`, `src/families/qwen/qwen4exp_engine/rocm/batch.cpp` |
+| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/{executor.cpp, executor_layers.cpp, executor_passes.cpp, executor_prefetch.cpp, executor_screen.cpp, step_reader.cpp, kernels_step_reader.hip.cpp, side_launch.hpp}`, `step_reader.hpp`, `engine_screen.cpp`, `screened_row.hpp`, `mask_builder.hpp`, `src/families/qwen/qwen4exp_engine/rocm/batch.cpp` |
 | Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `kernels_regw_gemm.hip.cpp`, `kernels_routed_gemm.hip.cpp`, `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), `bf16_prefill_wave64.hip`, small-batch waves under `src/families/qwen/kernels/` |
-| Operator tests | `tests/families/qwen/qwen4exp/*_test.cpp`, `mtp_audit.cpp`, `gpu_probe.cpp`, `reference_probe.cpp`; model suites in `src/models/qwen38_flash_next/tests/` |
+| Operator tests | `tests/families/qwen/qwen4exp/*_test.cpp`, `mtp_audit.cpp`, `mixed_steering_checks.{hpp,cpp}`, `gpu_probe.cpp`, `reference_probe.cpp`; model suites in `src/models/qwen38_flash_next/tests/` |
 | Core quant tests | `tests/runtime/quant/ggml_dequant_test.cpp`, `tests/runtime/quant/ggml_gemm_parity_test.cpp`, `src/models/qwen/tests/gemm_route_test.cpp` |
 | Scratch allowances | `tools/ci/kernel-resources.json` |
 | Benchmark and profiling tools | `tools/bench/`, `tools/prof/prof.py`, `tools/prof/isa_mix.py` |
