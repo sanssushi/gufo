@@ -1171,11 +1171,11 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                                static_cast<int>(l.ffn_gate_exps.type)) != 0 &&
                            c.num_experts_used <= 32 &&
                            rows <= kDecodeRows * kBatchSessions;
-  const bool route_batch =
-      vec_experts && (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
-                      l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
-      rows <= kRouteRows &&
-      rows * c.num_experts_used <= kRouterBatchSlots;
+  const bool route_batch = vec_experts &&
+                           (l.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
+                            l.ffn_gate_exps.type == core::GgmlType::kQ5_K) &&
+                           rows <= kRouteRows &&
+                           rows * c.num_experts_used <= kRouterBatchSlots;
   const bool routed =
       route_batch && l.router.format_state == nullptr &&
       l.router.rows == c.num_experts + 1 &&
