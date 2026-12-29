@@ -555,11 +555,11 @@ bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
       }
     }
   };
-  routed_tile_cols_ =
-      low_bit ? qwen4exp_mmq_low_bit_tile_cols_for_counts(
-                    counts_host_, static_cast<int>(c.num_experts))
-              : qwen4exp_mmq_routed_tile_cols_for_counts(
-                    counts_host_, static_cast<int>(c.num_experts));
+  routed_tile_cols_ = low_bit
+                          ? qwen4exp_mmq_low_bit_tile_cols_for_counts(
+                                counts_host_, static_cast<int>(c.num_experts))
+                          : qwen4exp_mmq_routed_tile_cols_for_counts(
+                                counts_host_, static_cast<int>(c.num_experts));
   if (layer != nullptr && Int8Experts(*layer)) {
     append(RoutedInt8TileRows(static_cast<std::uint32_t>(routed_tile_cols_)));
     routed_int8_tiles_ = n_tiles;
