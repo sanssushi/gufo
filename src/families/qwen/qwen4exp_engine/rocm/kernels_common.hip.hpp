@@ -2057,17 +2057,32 @@ __global__ void HcCombineMoeKernel(
         const float wk = weights[t * used + k];
         const float4 e =
             Load4(rows + static_cast<std::size_t>(k) * expert_stride + i);
-        b.x += wk * e.x;
-        b.y += wk * e.y;
-        b.z += wk * e.z;
-        b.w += wk * e.w;
+        if constexpr (std::is_same_v<ExpertT, float>) {
+          b.x = __fmaf_rn(wk, e.x, b.x);
+          b.y = __fmaf_rn(wk, e.y, b.y);
+          b.z = __fmaf_rn(wk, e.z, b.z);
+          b.w = __fmaf_rn(wk, e.w, b.w);
+        } else {
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
       }
       const float4 sh = *reinterpret_cast<const float4*>(
           shared_out + static_cast<std::size_t>(t) * hidden + i);
-      b.x += g * sh.x;
-      b.y += g * sh.y;
-      b.z += g * sh.z;
-      b.w += g * sh.w;
+      if constexpr (std::is_same_v<ExpertT, float>) {
+        b.x = __fmaf_rn(g, sh.x, b.x);
+        b.y = __fmaf_rn(g, sh.y, b.y);
+        b.z = __fmaf_rn(g, sh.z, b.z);
+        b.w = __fmaf_rn(g, sh.w, b.w);
+        asm volatile("" : "+v"(b.x), "+v"(b.y), "+v"(b.z), "+v"(b.w));
+      } else {
+        b.x += g * sh.x;
+        b.y += g * sh.y;
+        b.z += g * sh.z;
+        b.w += g * sh.w;
+      }
     }
 #pragma unroll
     for (std::uint32_t s = 0; s < kStreams; ++s) {
@@ -2095,7 +2110,14 @@ __global__ void HcCombineMoeKernel(
           // and disagree in the Q8 block scales. The pinned order is the
           // compiled order of the separate-store build this defers.
           const float4 n = v[s][c];
-          if (s == 3) {
+          if constexpr (std::is_same_v<ExpertT, float>) {
+            float sq = __fmul_rn(n.x, n.x);
+            sq = __fmaf_rn(n.y, n.y, sq);
+            sq = __fmaf_rn(n.z, n.z, sq);
+            sq = __fmaf_rn(n.w, n.w, sq);
+            asm volatile("" : "+v"(sq));
+            ss[s] = __fadd_rn(ss[s], sq);
+          } else if (s == 3) {
             ss[s] = __fmaf_rn(n.w, n.w, ss[s]);
             ss[s] = __fmaf_rn(n.y, n.y, ss[s]);
             ss[s] = __fmaf_rn(n.z, n.z, ss[s]);
