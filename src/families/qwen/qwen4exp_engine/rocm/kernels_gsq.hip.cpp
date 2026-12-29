@@ -41,13 +41,16 @@ bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
                      const float* gamma, __half* xn, void* xn_q8,
                      std::uint32_t n_tokens, std::uint32_t hidden,
                      std::uint32_t streams, float eps, hipStream_t stream,
-                     std::uint32_t norm_stride,
-                     const hip::SteeringTerm& steer) {
+                     const float* prior_out, const float* prior_w,
+                     float* inject_out, const float* inject_w,
+                     std::uint16_t* res16, bool res16_in,
+                     const hip::SteeringTerm& steer, std::size_t xn_pad,
+                     std::size_t expert_stride) {
   return HcCombineMoeLaunch(
       res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
       inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
-      nullptr, nullptr, nullptr, nullptr, WeightType::kF32, norm_stride,
-      nullptr, false, steer);
+      prior_out, prior_w, inject_out, inject_w, WeightType::kF32, 0, res16,
+      res16_in, steer, xn_pad, expert_stride);
 }
 
 void NarrowBf16Weights(const void* x, void* out, std::size_t count,

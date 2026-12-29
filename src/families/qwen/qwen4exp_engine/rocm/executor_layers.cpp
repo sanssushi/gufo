@@ -815,7 +815,9 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                           s_.router + c.num_experts, c.num_experts + 1,
                           c.num_experts_used, s_.inject, inject_parts_, gamma,
                           s_.xn_half, xn_q8t, n_tokens, c.hidden_size,
-                          c.hc_count, c.rms_eps, stream_, norm_stride, steer)) {
+                          c.hc_count, c.rms_eps, stream_, nullptr, nullptr,
+                          nullptr, nullptr, nullptr, false, steer,
+                          xn_half_ ? XnHalfPad() : 0, 0)) {
         return;
       }
       MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
