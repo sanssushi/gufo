@@ -1619,9 +1619,9 @@ when the vendored code is updated:
 - `mmq_args::mmq_x_request` with the host-side
   `dense_tile_cols`/requested-width selection; the routed tile-width path
   uses it.
-- `quantize_mmq_q8_1_silu` takes the gate and `x_up` rows during
-  down-projection quantization. The plain MMQ quantizer takes no `x_up`
-  argument.
+- `quantize_silu.{hpp,hip.cpp}` (gufo-owned, not vendored) takes the gate
+  and `x_up` rows during down-projection quantization. The plain vendored MMQ
+  quantizer takes no `x_up` argument.
 
 Policy: keep edits to vendored `mmq.hpp`/`ggml-common.h` at or near zero;
 re-imports must re-apply the recorded blocks.
@@ -1655,13 +1655,13 @@ re-imports must re-apply the recorded blocks.
 
 | Area | Files |
 | --- | --- |
-| Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}` |
-| Loader | `src/families/qwen/qwen4exp_model/weights.cpp` (`FormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`), `src/runtime/hip/buffer_sink.hpp` (`BufferSink`, `CountingSink`, `TakeBuffers` walk) |
-| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/{qwen4exp_mmq.h, qwen4exp_mmq.hip.cpp, mmvq.hip.cpp, quantize.hip.cpp, bf16_head_screen.hip.cpp, q6k_head_screen.hip.cpp, q6k_planar.hpp}` |
-| Vendored MMQ | `src/families/qwen/qwen4exp_mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, …}`, `VENDOR.md` |
+| Type layer | `src/formats/gguf/cpp/gguf_reader.hpp`, `src/runtime/quant/ggml_dequant.{hpp,cpp}`, `src/runtime/quant/ggml_dequant_gsq.cpp`, `src/runtime/quant/ggml_gemm_gsq.{hpp,cpp}` |
+| Loader | `src/families/qwen/qwen4exp_model/weights.cpp`, `weights_gsq.hpp` (`WeightFormatOf`, role allowlists), `src/families/qwen/qwen4exp_engine/rocm/device_model.cpp` (upload checks, `Stack`, `kTailMargin`), `src/runtime/hip/buffer_sink.hpp` (`BufferSink`, `CountingSink`, `TakeBuffers` walk) |
+| Adapter (gufo-owned) | `src/families/qwen/qwen4exp_mmq/{qwen4exp_mmq.h, qwen4exp_mmq.hip.cpp, mmvq.hip.cpp, quantize.hip.cpp, quantize_silu.hip.cpp, quantize_silu.hpp, bf16_head_screen.hip.cpp, q6k_head_screen.hip.cpp, q6k_planar.hpp}` |
+| Vendored MMQ | `src/families/qwen/qwen4exp_mmq/{mmq.hpp, mmvq.hpp, vecdotq.hpp, common.hpp, ggml-common.h, mmid.hip.cpp, quantize.hip.cpp, …}`, `VENDOR.md` |
 | Shared decoders | `src/families/qwen/hip_common/quant_ops.hpp` (`DecodeQuantSub16`, IQ2/IQ3 grid-group decode) |
-| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/{executor.cpp, executor_layers.cpp, executor_passes.cpp, executor_prefetch.cpp, executor_screen.cpp, step_reader.cpp, kernels_step_reader.hip.cpp, side_launch.hpp}`, `step_reader.hpp`, `engine_screen.cpp`, `screened_row.hpp`, `mask_builder.hpp`, `src/families/qwen/qwen4exp_engine/rocm/batch.cpp` |
-| Other kernels | `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `kernels_regw_gemm.hip.cpp`, `kernels_routed_gemm.hip.cpp`, `w8a8_wave64.hip` (`KQuantWmmaType`), `moe_wave32.hip.cpp` (Q4_K grouped batch), `bf16_prefill_wave64.hip`, small-batch waves under `src/families/qwen/kernels/` |
+| Executor / dispatch | `src/families/qwen/qwen4exp_engine/rocm/{executor.cpp, executor_gsq.hpp, executor_internal.hpp, executor_layers.cpp, executor_passes.cpp, executor_prefetch.cpp, executor_screen.cpp, step_reader.cpp, kernels_step_reader.hip.cpp, side_launch.hpp}`, `step_reader.hpp`, `engine_screen.cpp`, `screened_row.hpp`, `mask_builder.hpp`, `src/families/qwen/qwen4exp_engine/rocm/batch.cpp` |
+| Other kernels | `kernels_common.hip.hpp`, `kernels_gsq_common.hip.hpp`, `kernels_gsq.hip.cpp` (`KQuantWmmaType`, `RoutedF16Type`, `HcCombineMoeF32`, `NarrowBf16Weights`), `kernels.hip.cpp` (`PrefetchRangesKernelLaunch`, `RestoreGdnLayers`, `DenseF16GEMMKernel`/`UnquantizedF16Gemm`, `HcDownF16SiluGemm`, `AttentionF16Gemm`/`AttentionMixedF16Gemm`, `DenseQuantF16SsmGemm`/`SsmConvBoundaryKernel`, `SmallGemmKernel`, `SmallGemmWideKernel`/`SmallGemmWideBatch`), `kernels_regw_gemm.hip.cpp`, `kernels_routed_gemm.hip.cpp`, `w8a8_wave64.hip`, `moe_wave32.hip.cpp` (Q4_K grouped batch), `bf16_prefill_wave64.hip`, small-batch waves under `src/families/qwen/kernels/` |
 | Operator tests | `tests/families/qwen/qwen4exp/*_test.cpp`, `mtp_audit.cpp`, `mixed_steering_checks.{hpp,cpp}`, `gpu_probe.cpp`, `reference_probe.cpp`; model suites in `src/models/qwen38_flash_next/tests/` |
 | Core quant tests | `tests/runtime/quant/ggml_dequant_test.cpp`, `tests/runtime/quant/ggml_gemm_parity_test.cpp`, `src/models/qwen/tests/gemm_route_test.cpp` |
 | Scratch allowances | `tools/ci/kernel-resources.json` |
