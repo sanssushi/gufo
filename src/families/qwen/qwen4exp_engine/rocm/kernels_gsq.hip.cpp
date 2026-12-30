@@ -5,6 +5,20 @@
 
 namespace gufo::models::qwen4exp::rocm {
 
+bool KQuantWmmaType(core::GgmlType type) {
+  switch (type) {
+    case core::GgmlType::kQ4_K:
+    case core::GgmlType::kQ5_K:
+    case core::GgmlType::kQ6_K:
+    case core::GgmlType::kIQ4_NL:
+    case core::GgmlType::kIQ4_XS:
+    case core::GgmlType::kIQ3_S:
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::size_t RoutedF16BlockElems(WeightType type) {
   switch (type) {
     case WeightType::kQ4_K:
