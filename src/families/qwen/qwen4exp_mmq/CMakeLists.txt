@@ -11,7 +11,8 @@ set(QWEN4EXP_MMQ_SOURCES
   mmvq.hip.cpp
   moe_fused_q8.hip.cpp
   moe_wave32.hip.cpp
-  quantize.hip.cpp)
+  quantize.hip.cpp
+  quantize_silu.hip.cpp)
 
 add_library(gufo_qwen_qwen4exp_mmq STATIC ${QWEN4EXP_MMQ_SOURCES})
 set_source_files_properties(${QWEN4EXP_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)

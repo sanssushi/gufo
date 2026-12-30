@@ -7,6 +7,7 @@ namespace qwen4exp_mmq {
 #include "mmq.hpp"
 #include "mmvq.hpp"
 #include "quantize.hpp"
+#include "quantize_silu.hpp"
 #include "mmid.hpp"
 // Launch hints set by the calling executor immediately before a routed
 // launch on the same thread. Thread-local, so executors of different models
