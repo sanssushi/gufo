@@ -6,58 +6,12 @@
 #include <utility>
 
 #include "src/families/qwen/config/hadamard_metadata.hpp"
+#include "src/families/qwen/qwen4exp_model/weights_gsq.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
 
 using core::GgmlType;
-
-struct Format {
-  std::uint32_t block;
-  std::uint32_t bytes;
-};
-
-/// Storage geometry of the formats this runtime decodes. Unknown types get a
-/// zero block, which every validation below rejects.
-[[nodiscard]] Format FormatOf(GgmlType type) noexcept {
-  switch (type) {
-    case GgmlType::kF32:
-      return {1, 4};
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-      return {1, 2};
-    case GgmlType::kQ8_0:
-      return {32, 34};
-    case GgmlType::kQ5_0:
-      return {32, 22};
-    case GgmlType::kQ5_1:
-      return {32, 24};
-    case GgmlType::kIQ4_NL:
-      return {32, 18};
-    case GgmlType::kQ2_0:
-      return {64, 18};
-    case GgmlType::kQ4_K:
-      return {256, 144};
-    case GgmlType::kQ5_K:
-      return {256, 176};
-    case GgmlType::kQ6_K:
-      return {256, 210};
-    case GgmlType::kIQ2_XXS:
-      return {256, 66};
-    case GgmlType::kIQ2_XS:
-      return {256, 74};
-    case GgmlType::kIQ2_S:
-      return {256, 82};
-    case GgmlType::kIQ3_XXS:
-      return {256, 98};
-    case GgmlType::kIQ3_S:
-      return {256, 110};
-    case GgmlType::kIQ4_XS:
-      return {256, 136};
-    default:
-      return {0, 0};
-  }
-}
 
 struct Binder {
   const core::GgufReader& reader;
@@ -77,6 +31,14 @@ struct Binder {
   /// Binds `name` with the exact shape and one of the accepted formats.
   TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
                 std::uint64_t experts, std::initializer_list<GgmlType> types,
+                bool required = true) {
+    return Get(name, cols, rows, experts,
+               std::span<const GgmlType>(types.begin(), types.size()),
+               required);
+  }
+
+  TensorRef Get(const std::string& name, std::uint64_t cols, std::uint64_t rows,
+                std::uint64_t experts, std::span<const GgmlType> types,
                 bool required = true) {
     TensorRef t;
     const auto* info = reader.FindTensor(name);
@@ -102,7 +64,7 @@ struct Binder {
     for (auto type : types) {
       type_ok = type_ok || info->type == type;
     }
-    const Format format = FormatOf(info->type);
+    const WeightFormat format = WeightFormatOf(info->type);
     if (!type_ok || format.block == 0 || cols % format.block != 0) {
       std::string message = "tensor " + name + " has unsupported format " +
                             std::string(core::ToString(info->type));
@@ -163,8 +125,6 @@ struct Binder {
     const std::uint64_t hc_dim = c.HcDim();
     // Q5_K / Q6_K (the model file's own MTP block) are re-encoded as Q8_0 at
     // upload.
-    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                              GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
     // Newer converters write [down | inject] as one weight, since both read
     // the same normalized streams.
@@ -172,19 +132,18 @@ struct Binder {
         reader.FindTensor(prefix + "_down_inject.weight") != nullptr) {
       const TensorRef fused =
           Get(prefix + "_down_inject.weight", hc_dim,
-              std::uint64_t{c.hc_low_rank} + c.hc_count, 1, mixer_types);
+              std::uint64_t{c.hc_low_rank} + c.hc_count, 1, MixerTypes());
       m.down = Slice(fused, 0, c.hc_low_rank);
       m.inject = Slice(fused, c.hc_low_rank, c.hc_count);
     } else {
       m.down =
-          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_types);
+          Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, MixerTypes());
       if (with_inject) {
         m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
-                        GgmlType::kBF16});
+                       MixerInjectTypes());
       }
     }
-    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, MixerTypes());
     return m;
   }
 
@@ -195,27 +154,6 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K,   GgmlType::kQ5_K,
-                        GgmlType::kQ4_K, GgmlType::kIQ4_XS, GgmlType::kIQ3_S,
-                        GgmlType::kBF16, GgmlType::kF16,    GgmlType::kF32};
-    const auto shexp = {GgmlType::kQ8_0,   GgmlType::kQ6_K,   GgmlType::kQ5_K,
-                        GgmlType::kQ4_K,   GgmlType::kIQ4_XS, GgmlType::kIQ3_S,
-                        GgmlType::kIQ4_NL, GgmlType::kQ2_0,   GgmlType::kBF16,
-                        GgmlType::kF16,    GgmlType::kF32};
-    // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
-    // re-encoded as Q8_0 at upload, in any layer.
-    const auto experts = {
-        GgmlType::kQ4_K,   GgmlType::kQ5_K,  GgmlType::kQ6_K,
-        GgmlType::kQ5_1,   GgmlType::kQ8_0,  GgmlType::kBF16,
-        GgmlType::kIQ4_NL, GgmlType::kQ2_0,  GgmlType::kIQ2_XXS,
-        GgmlType::kIQ2_XS, GgmlType::kIQ2_S, GgmlType::kIQ3_XXS,
-        GgmlType::kIQ3_S,  GgmlType::kIQ4_XS};
-    const auto down_experts = {
-        GgmlType::kQ4_K,    GgmlType::kQ5_K,   GgmlType::kQ6_K,
-        GgmlType::kQ5_0,    GgmlType::kQ5_1,   GgmlType::kQ8_0,
-        GgmlType::kBF16,    GgmlType::kIQ4_NL, GgmlType::kQ2_0,
-        GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS, GgmlType::kIQ2_S,
-        GgmlType::kIQ3_XXS, GgmlType::kIQ3_S,  GgmlType::kIQ4_XS};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -226,52 +164,54 @@ struct Binder {
       if (reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
         const TensorRef fused =
             Get(p + "attn_qkv_gate.weight", hidden,
-                std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1, dense);
+                std::uint64_t{c.SsmConvChannels()} + c.SsmValueDim(), 1,
+                DenseTypes());
         l.ssm_qkv = Slice(fused, 0, c.SsmConvChannels());
         l.ssm_gate = Slice(fused, c.SsmConvChannels(), c.SsmValueDim());
       } else {
-        l.ssm_qkv =
-            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-        l.ssm_gate =
-            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+        l.ssm_qkv = Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1,
+                        DenseTypes());
+        l.ssm_gate = Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1,
+                         DenseTypes());
       }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      const auto gate_types = {GgmlType::kF32, GgmlType::kBF16,
-                               GgmlType::kQ8_0};
       if (reader.FindTensor(p + "ssm_beta_alpha.weight") != nullptr) {
         const TensorRef fused =
             Get(p + "ssm_beta_alpha.weight", hidden,
-                2 * std::uint64_t{c.ssm_num_v_heads}, 1, gate_types);
+                2 * std::uint64_t{c.ssm_num_v_heads}, 1, GateTypes());
         l.ssm_beta = Slice(fused, 0, c.ssm_num_v_heads);
         l.ssm_alpha = Slice(fused, c.ssm_num_v_heads, c.ssm_num_v_heads);
       } else {
         l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                          gate_types);
+                          GateTypes());
         l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                         gate_types);
+                         GateTypes());
       }
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_norm =
           Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
+      l.ssm_out =
+          Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, DenseTypes());
     } else {
-      l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_out =
-          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
+      l.attn_q = Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1,
+                     DenseTypes());
+      l.attn_k =
+          Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, DenseTypes());
+      l.attn_v =
+          Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, DenseTypes());
+      l.attn_out = Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1,
+                       DenseTypes());
       l.attn_q_norm =
           Get(p + "attn_q_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.attn_k_norm =
           Get(p + "attn_k_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.indexer_q = Get(p + "indexer.q_proj.weight", hidden,
-                        c.indexer_heads * c.indexer_head_dim, 1, dense);
+                        c.indexer_heads * c.indexer_head_dim, 1, DenseTypes());
       l.indexer_k = Get(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim,
-                        1, dense);
+                        1, DenseTypes());
       l.indexer_q_norm = Get(p + "indexer.q_norm.weight", c.indexer_head_dim, 1,
                              1, {GgmlType::kF32});
       l.indexer_k_norm = Get(p + "indexer.k_norm.weight", c.indexer_head_dim, 1,
@@ -280,8 +220,9 @@ struct Binder {
 
     if (ple) {
       const std::uint64_t ple_dim = c.PleEmbeddingDim();
-      l.ple_key = Get(p + "ple_key.weight", ple_dim, hc_dim, 1, dense);
-      l.ple_value = Get(p + "ple_value.weight", ple_dim, hidden, 1, dense);
+      l.ple_key = Get(p + "ple_key.weight", ple_dim, hc_dim, 1, DenseTypes());
+      l.ple_value =
+          Get(p + "ple_value.weight", ple_dim, hidden, 1, DenseTypes());
       l.ple_norm_key =
           Get(p + "ple_norm_key.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_norm_query =
@@ -292,22 +233,22 @@ struct Binder {
                          {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
     }
 
-    l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
-                   {GgmlType::kF32, GgmlType::kBF16});
+    l.router =
+        Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1, RouterTypes());
     l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
-                          c.num_experts, experts);
+                          c.num_experts, ExpertTypes());
     l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
-                        c.num_experts, experts);
+                        c.num_experts, ExpertTypes());
     l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
-                          c.num_experts, down_experts);
-    l.shexp_gate_inp = Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1,
-                           {GgmlType::kF32, GgmlType::kBF16});
-    l.shexp_gate =
-        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, shexp);
-    l.shexp_up =
-        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, shexp);
-    l.shexp_down =
-        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, shexp);
+                          c.num_experts, DownExpertTypes());
+    l.shexp_gate_inp =
+        Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, RouterTypes());
+    l.shexp_gate = Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff,
+                       1, SharedExpertTypes());
+    l.shexp_up = Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1,
+                     SharedExpertTypes());
+    l.shexp_down = Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden,
+                       1, SharedExpertTypes());
 
     if (nextn) {
       l.nextn_enorm =
@@ -315,7 +256,7 @@ struct Binder {
       l.nextn_hnorm =
           Get(p + "nextn.hnorm.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.nextn_eh_proj =
-          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, dense);
+          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, DenseTypes());
       l.nextn_head = Mixer(p + "nextn.hc_head", c, false);
     }
     return l;
@@ -325,7 +266,7 @@ struct Binder {
 }  // namespace
 
 std::size_t TensorRef::RowBytes() const noexcept {
-  const Format f = FormatOf(type);
+  const WeightFormat f = WeightFormatOf(type);
   if (f.block == 0 || cols % f.block != 0) {
     return 0;
   }
@@ -357,11 +298,6 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.config = *config;
   w.hadamard_folded = HasHadamardMetadata(reader);
   const Config& c = w.config;
-  const auto embd = {GgmlType::kQ8_0,   GgmlType::kIQ4_NL, GgmlType::kIQ3_S,
-                     GgmlType::kIQ4_XS, GgmlType::kQ6_K,   GgmlType::kBF16,
-                     GgmlType::kF16,    GgmlType::kF32};
-  const auto output = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K,
-                       GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -372,10 +308,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, embd);
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, output, false);
+  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
+                       EmbeddingTypes());
+  w.output = b.Get("output.weight", c.hidden_size, c.vocab_size, 1,
+                   OutputTypes(), false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }
@@ -390,10 +326,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     if (rows < c.ple_rows) {
       b.Fail("per_layer_token_embd.weight is missing or too short");
     } else {
-      w.ple_table =
-          b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
-                {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16,
-                 GgmlType::kQ5_0});
+      w.ple_table = b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows,
+                          1, PleTableTypes());
     }
   }
   w.layers.reserve(c.num_layers);
