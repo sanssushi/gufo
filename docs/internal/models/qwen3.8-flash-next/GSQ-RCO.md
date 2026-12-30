@@ -1181,10 +1181,10 @@ lookup drafts. The timing tolerance does not apply to correctness.
 
 | Mode | Test | Candidate/main pairs | Best |
 | --- | --- | --- | ---: |
-| AR | pp2048, d32768 | `+0.39%`, `-1.61%` | +0.39% |
-| AR | tg128, d32768 | `-0.27%`, `-1.28%` | -0.27% |
-| MTP | pp2048, d32768 | `-0.72%`, `-0.67%` | -0.67% |
-| MTP | tg128, d32768 | `-0.79%`, `-0.30%` | -0.30% |
+| AR | pp2048, d32768 | `-0.81%`, `+1.76%` | +1.76% |
+| AR | tg128, d32768 | `-0.47%`, `+1.70%` | +1.70% |
+| MTP | pp2048, d32768 | `-0.45%`, `-0.49%` | -0.45% |
+| MTP | tg128, d32768 | `-0.11%`, `-0.54%` | -0.11% |
 
 The benchmark setup is `gufo bench`, greedy,
 `-p 2048 -n 128 -d 0,32768 -r 1 -v`, single user. Depth (`d`) is the number
@@ -1206,32 +1206,33 @@ slower than the control.
 
 | Mode | Test | iq3-xxs vs q4 | iq3-s vs q4 | iq4-xs vs q4 |
 | --- | --- | ---: | ---: | ---: |
-| AR | pp2048, d0 | -7.69% | -2.34% | -0.55% |
-| AR | pp2048, d32768 | -7.98% | -8.21% | -6.49% |
-| AR | tg128, d0 | -2.78% | -14.49% | -2.13% |
-| AR | tg128, d32768 | -1.89% | -14.03% | -1.26% |
-| MTP | pp2048, d0 | -8.60% | -9.37% | -3.99% |
-| MTP | pp2048, d32768 | -6.94% | -7.69% | -6.58% |
-| MTP | tg128, d0 | -5.55% | -19.58% | +13.76% |
-| MTP | tg128, d32768 | +1.11% | -4.49% | -5.04% |
+| AR | pp2048, d0 | -8.20% | -4.20% | +5.08% |
+| AR | pp2048, d32768 | -7.46% | -8.21% | -7.11% |
+| AR | tg128, d0 | +2.79% | -9.45% | +4.08% |
+| AR | tg128, d32768 | -1.88% | -14.11% | -1.38% |
+| MTP | pp2048, d0 | -17.80% | -8.81% | -5.14% |
+| MTP | pp2048, d32768 | -7.25% | -7.97% | -6.35% |
+| MTP | tg128, d0 | -8.90% | -20.39% | +12.29% |
+| MTP | tg128, d32768 | +2.89% | -4.26% | -5.28% |
 
-At depth 32768 the AR decode cells are 1.89% below Q4 for IQ3_XXS, 14.03%
-below for IQ3_S and 1.26% below for IQ4_XS. MTP decode is 1.11% above Q4 for
-IQ3_XXS, 4.49% below for IQ3_S and 5.04% below for IQ4_XS. AR prefill is
-7.98% (IQ3_XXS), 8.21% (IQ3_S) and 6.49% (IQ4_XS) below Q4; MTP prefill is
-6.94%, 7.69% and 6.58% below. The deep MTP cells time the multi-row
+At depth 32768 the AR decode cells are 1.88% below Q4 for IQ3_XXS, 14.11%
+below for IQ3_S and 1.38% below for IQ4_XS. MTP decode is 2.89% above Q4 for
+IQ3_XXS, 4.26% below for IQ3_S and 5.28% below for IQ4_XS. AR prefill is
+7.46% (IQ3_XXS), 8.21% (IQ3_S) and 7.11% (IQ4_XS) below Q4; MTP prefill is
+7.25%, 7.97% and 6.35% below. The deep MTP cells time the multi-row
 verification forward because the copied prompt-lookup proposals bypass the
 draft head.
 The depth-32768 cells are same-state bracket pairs in the fast host state,
-where the Q4 control reads about 1621-1634 t/s in AR prefill, 33.8 t/s in AR
-decode, 1569-1581 t/s in MTP prefill and 131.9-133.0 t/s in MTP decode. The
-slower state drops the Q4 control by up to a fifth while the target lanes
-move less, so a pair that spans both states is not comparable. IQ4_XS
-measurements describe a separate quantization and carry no parity threshold.
+where the Q4 control reads about 1628-1634 t/s in AR prefill, 34.1-34.2 t/s
+in AR decode, 1569-1577 t/s in MTP prefill and 132.0-132.7 t/s in MTP
+decode. The slower state drops the Q4 control by up to a fifth while the
+target lanes move less, so a pair that spans both states is not comparable.
+IQ4_XS measurements describe a separate quantization and carry no parity
+threshold.
 
-The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 1.89% below and
-14.03% below Q4, AR prefill 7.98% and 8.21% below, MTP prefill 6.94% and
-7.69% below, and MTP decode 1.11% above and 4.49% below. In the
+The depth-32768 ordering places IQ3_XXS and IQ3_S AR decode 1.88% below and
+14.11% below Q4, AR prefill 7.46% and 8.21% below, MTP prefill 7.25% and
+7.97% below, and MTP decode 2.89% above and 4.26% below. In the
 prefill pass the routed gate/up pair runs at parity with the control
 (301 ms against 296 ms); the IQ3_S excess sits in its dense and
 shared-expert routes, not in the pair stage. Within the dense routes the
@@ -1293,7 +1294,7 @@ hyper-connection chain described under Decode.
   BF16 down projection, which moves its 6.55 MB of weights at 74-88 GB/s at
   2-32 rows (117 GB/s at one token) while the same bytes run at
   150-190 GB/s in the up projection. At depth 32768 the IQ3_S and IQ3_XXS
-  deep MTP decode cells sit 4.49% below and 1.11% above Q4. IQ4_NL reads
+  deep MTP decode cells sit 4.26% below and 2.89% above Q4. IQ4_NL reads
   each expert's K=640 weights once per two-token wave and measures about
   twice the IQ3_XXS Q2_0 down, which uses four-token waves.
 - A shared expert with quantized weights runs on the side stream beside the
