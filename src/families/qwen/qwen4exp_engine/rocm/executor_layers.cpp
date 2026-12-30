@@ -24,13 +24,14 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
       }
       const bool planar = PlanarHead(w);
       auto* const launch = planar ? nullptr : TrackLaunch();
-      if ((planar ? qwen4exp_mmq_q8_0p_dense_vec_preq(
-                        w.data, q.data, out, static_cast<int>(w.rows),
-                        static_cast<int>(q.n), static_cast<int>(w.cols), stream_)
-                  : qwen4exp_mmq_q8_0_dense_vec_preq(
-                        w.data, nullptr, q.data, out, static_cast<int>(w.rows),
-                        static_cast<int>(q.n), static_cast<int>(w.cols), stream_,
-                        launch)) != 0) {
+      if ((planar
+               ? qwen4exp_mmq_q8_0p_dense_vec_preq(
+                     w.data, q.data, out, static_cast<int>(w.rows),
+                     static_cast<int>(q.n), static_cast<int>(w.cols), stream_)
+               : qwen4exp_mmq_q8_0_dense_vec_preq(
+                     w.data, nullptr, q.data, out, static_cast<int>(w.rows),
+                     static_cast<int>(q.n), static_cast<int>(w.cols), stream_,
+                     launch)) != 0) {
         AssignError(error_msg, "Q8_0 GEMV failed");
         return false;
       }
@@ -645,8 +646,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
                             std::string* error_msg,
-                            qwen4exp_mmq_progress* launch,
-                            bool swiglu) const {
+                            qwen4exp_mmq_progress* launch, bool swiglu) const {
   if (a.format_state != nullptr || b.format_state != nullptr) [[unlikely]] {
     const ext::qwen::qwen4exp::LinearJob jobs[] = {{ToTensor(a), out},
                                                    {ToTensor(b), s_.up_e}};
