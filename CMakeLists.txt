@@ -577,7 +577,9 @@ add_library(gufo_core STATIC
   src/runtime/speculative/prompt_views.cpp
   src/runtime/hip/hipblaslt_plan_database.cpp
   src/runtime/quant/ggml_dequant.cpp
+  src/runtime/quant/ggml_dequant_gsq.cpp
   src/runtime/quant/ggml_gemm.cpp
+  src/runtime/quant/ggml_gemm_gsq.cpp
   src/formats/audio_decode/cpp/audio.cpp
   src/formats/audio_decode/cpp/resample.cpp
 )
